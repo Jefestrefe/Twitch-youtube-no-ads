@@ -883,7 +883,7 @@ for it in items:
 
     def play_youtube_id(video_id, queue=None):
         if state["playing"]:
-            set_status("Detene la reproduccion actual primero (boton Detener).")
+            set_status("Ya hay una reproduccion en curso: usa Detener primero.")
             return
         if player_kind != "mpv":
             messagebox.showerror("TwitchLite", "YouTube en PC necesita mpv. Ejecuta instalar.bat.")
@@ -922,7 +922,7 @@ for it in items:
         if vid and "list=" in text:
             # Playlist/Mix real: mpv + yt-dlp avanza solo entre videos de la lista.
             if state["playing"]:
-                set_status("Detene la reproduccion actual primero (boton Detener).")
+                set_status("Ya hay una reproduccion en curso: usa Detener primero.")
                 return
             if player_kind != "mpv":
                 messagebox.showerror("TwitchLite", "YouTube en PC necesita mpv. Ejecuta instalar.bat.")

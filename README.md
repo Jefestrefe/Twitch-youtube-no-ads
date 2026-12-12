@@ -75,18 +75,18 @@ Si `instalar.bat` no puede instalar mpv, descárgalo desde <https://mpv.io> y vu
 
 En la ventana, botón **YouTube** arriba de todo:
 
-- Escribí una búsqueda (Enter) o pegá un link/id de video → doble clic en un resultado para reproducirlo con mpv (pantalla completa igual). El selector de calidad elige el formato (hasta solo audio).
+- Escribe una búsqueda (Enter) o pega un link/id de video → doble clic en un resultado para reproducirlo con mpv (pantalla completa igual). El selector de calidad elige el formato (hasta solo audio).
 - yt-dlp corre como proceso externo solo al resolver (**pico transitorio ~70 MB por 2–3 s**); en régimen no suma RAM permanente (el mismo mpv de Twitch). `instalar.bat` ya lo instala junto a Streamlink.
-- **Conectar YouTube** (mismo Client-ID/Secret de TV que en el teléfono, ver `../twitch-android/README.md`): muestra un código para `google.com/device`; después, **Mis suscripciones** carga los últimos videos de tus canales reales (API oficial). Los tokens quedan en `twitchlite_config.json` de esta carpeta: no lo compartas.
+- **Conectar YouTube** (con tu Client-ID/Secret de TV; ver la guía de Google en el README de TwitchMovil): muestra un código para `google.com/device`; después, **Mis suscripciones** carga los últimos videos de tus canales reales (API oficial). Los tokens quedan en `twitchlite_config.json` de esta carpeta: no lo compartas.
 
 ## Actualizar TwitchLite
 
 Botón **⟳ Actualizar** en la ventana: consulta el servidor local de actualizaciones
-(`http://127.0.0.1:8777/pc/latest.json`, ver `../twitch-android/2_servir_actualizaciones.bat`),
+(`http://127.0.0.1:8777/pc/latest.json`, ver `2_servir_actualizaciones.bat` de TwitchMovil),
 descarga la versión nueva, verifica su SHA-256, guarda backup `.bak`, reemplaza el archivo y se reinicia solo.
 Por consola: `python TwitchLite.pyw --check-update` (solo consulta, no aplica nada).
 
-**Edición portable (`TwitchLite.exe`):** el mismo botón ⟳ se auto-actualiza desde **GitHub Releases**: consulta la última release del repo configurado (`github_repo` en el config, formato `usuario/repo`), baja `TwitchLitePortable.zip`, verifica su SHA-256 y un helper la aplica conservando tu `twitchlite_config.json`, reabriendo la app sola. Assets de release listos en `../twitch-android/github-release/` (`latest.json` + `TwitchLitePortable.zip` + `TwitchMovil.apk`), generados con `publicar_actualizacion.py`.
+**Edición portable (`TwitchLite.exe`):** el mismo botón ⟳ se auto-actualiza desde **GitHub Releases**: consulta la última release del repo configurado (`github_repo` en el config, formato `usuario/repo`), baja `TwitchLitePortable.zip`, verifica su SHA-256 y un helper la aplica conservando tu `twitchlite_config.json`, reabriendo la app sola. Los assets de release (`latest.json` + `TwitchLitePortable.zip` + `TwitchMovil.apk`) se generan con `publicar_actualizacion.py`.
 
 ## Desinstalar
 
