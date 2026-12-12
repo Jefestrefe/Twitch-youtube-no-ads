@@ -1,0 +1,9 @@
+# Nunca publicar: tokens, secretos y caches locales
+twitchlite_config.json
+*.bak
+*.bak.*
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
