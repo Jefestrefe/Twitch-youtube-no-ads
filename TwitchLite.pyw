@@ -32,6 +32,8 @@ import queue
 import random
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -52,7 +54,12 @@ from pathlib import Path
 CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 PLAYBACK_TOKEN_HASH = "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-APP_VERSION = "1.2.8"
+APP_VERSION = "1.4.7"
+TWITCH_SCOPES = "user:read:follows chat:read chat:edit moderator:manage:banned_users"
+TWITCH_REDIRECT_URI = "http://localhost:17533"
+TWITCH_IRC_HOST = "irc.chat.twitch.tv"
+TWITCH_IRC_PORT = 6697
+SEVEN_TV_API = "https://7tv.io/v3"
 GITHUB_REPO_DEFAULT = "Jefestrefe/Twitch-youtube-no-ads"
 # Scope completo: readonly alcanza para Data API, pero InnerTube (sugerencias) exige el scope youtube.
 GOOGLE_SCOPE = "https://www.googleapis.com/auth/youtube"
@@ -329,8 +336,12 @@ def build_gui(autoplay=None):
 
     root = tk.Tk()
     root.title("TwitchLite - Twitch ligero, sin navegador")
-    root.geometry("560x440")
-    root.minsize(480, 380)
+    _saved_geo = cfg.get("window_geometry") or ""
+    try:
+        root.geometry(_saved_geo if "x" in _saved_geo else "680x640")
+    except Exception:
+        root.geometry("680x640")
+    root.minsize(600, 560)
     root.configure(bg="#0e0e10")
 
     style = ttk.Style(root)
@@ -347,7 +358,13 @@ def build_gui(autoplay=None):
     events = queue.Queue()
     state = {"proc": None, "playing": False, "stopping": False, "channel": None,
              "yt_results": [], "yt_gen": 0, "thumb_cache": {}, "yt_iids": {},
-             "yt_queue": [], "yt_login_running": False, "updating": False}
+             "yt_queue": [], "yt_login_running": False, "updating": False,
+             "twitch_login_running": False, "follows": [],
+             "chat_on": False, "chat_sock": None, "chat_win": None, "chat_text": None,
+             "chat_entry": None, "chat_channel": None, "chat_is_mod": False,
+             "chat_broadcaster_id": None, "chat_tags": set(),
+             "emote_map": {}, "emote_imgs": {}, "emote_order": [],
+             "emote_inflight": set(), "emote_failed": set()}
 
     # --- Cabecera ---
     tk.Label(root, text="TwitchLite", fg="#a970ff", bg="#0e0e10",
@@ -453,11 +470,27 @@ def build_gui(autoplay=None):
     yt_list.configure(yscrollcommand=yt_scroll.set)
     yt_scroll.pack(side="right", fill="y")
     yt_list.pack(side="left", fill="both", expand=True)
-
-    tk.Label(root, text="Ayuda: doble clic en el historial para reproducir · Enter para reproducir · "
+    twitch_acct_row = tk.Frame(root, bg="#0e0e10")
+    btn_twitch_connect = tk.Button(twitch_acct_row, text="Conectar Twitch", fg="white", bg="#9146ff",
+                                   activebackground="#772ce8", activeforeground="white",
+                                   relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5, cursor="hand2")
+    btn_twitch_connect.pack(side="left")
+    btn_follows = tk.Button(twitch_acct_row, text="Seguidos en vivo", fg="#efeff1", bg="#2f2f35",
+                            activebackground="#3d3d46", activeforeground="white",
+                            relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5, cursor="hand2")
+    btn_follows.pack(side="left", padx=(8, 0))
+    chat_var = tk.BooleanVar(value=False)
+    btn_chat_check = tk.Checkbutton(twitch_acct_row, text="Chat en vivo", variable=chat_var,
+                                    fg="#efeff1", bg="#0e0e10", activebackground="#0e0e10",
+                                    activeforeground="#efeff1", selectcolor="#2f2f35",
+                                    font=("Segoe UI", 9, "bold"))
+    btn_chat_check.pack(side="left", padx=(12, 0))
+    twitch_acct_row.pack(fill="x", padx=16, pady=(8, 0), before=log_box)
+    help_label = tk.Label(root, text="Ayuda: doble clic en el historial para reproducir · Enter para reproducir · "
                         "en el video: espacio=pausa, f=pantalla completa, q=salir, m=silencio",
              fg="#5c5c66", bg="#0e0e10", font=("Segoe UI", 8),
-             wraplength=520, justify="left").pack(anchor="w", padx=16, pady=(6, 10))
+             wraplength=520, justify="left")
+    help_label.pack(anchor="w", padx=16, pady=(6, 10))
 
     # --- Registro de actividad ---
     def log(msg):
@@ -665,13 +698,554 @@ def build_gui(autoplay=None):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _fill_twitch_user(access):
+        v = twitch_validate_token(access)
+        if v.get("user_id"):
+            cfg["twitch_user_id"] = v["user_id"]
+        if v.get("login"):
+            cfg["twitch_login"] = v["login"]
+        return v
+
+    def ensure_twitch_token():
+        access = cfg.get("twitch_access_token") or ""
+        try:
+            exp = float(cfg.get("twitch_expires_at") or 0)
+        except Exception:
+            exp = 0
+        refresh = cfg.get("twitch_refresh_token") or ""
+        if access and exp > time.time() + 60:
+            if not cfg.get("twitch_user_id"):
+                try:
+                    _fill_twitch_user(access)
+                    save_config(cfg)
+                except Exception:
+                    pass
+            return access
+        if refresh:
+            try:
+                tok = twitch_refresh_token(refresh, cfg.get("twitch_client_id") or CLIENT_ID, cfg.get("twitch_client_secret") or "")
+                cfg["twitch_access_token"] = tok.get("access_token", access)
+                if tok.get("refresh_token"):
+                    cfg["twitch_refresh_token"] = tok["refresh_token"]
+                cfg["twitch_expires_at"] = time.time() + int(tok.get("expires_in") or 0)
+                if not cfg.get("twitch_user_id"):
+                    try:
+                        _fill_twitch_user(cfg["twitch_access_token"])
+                    except Exception:
+                        pass
+                save_config(cfg)
+                return cfg["twitch_access_token"]
+            except Exception:
+                return access
+        return access
+
+    def update_twitch_button():
+        login = cfg.get("twitch_login") or ""
+        if login:
+            btn_twitch_connect.configure(text=f"Twitch: {login} (clic: desconectar)")
+            btn_follows.configure(state="normal")
+        else:
+            btn_twitch_connect.configure(text="Conectar Twitch")
+            btn_follows.configure(state="disabled")
+
+    def on_twitch_connect():
+        if cfg.get("twitch_login"):
+            if messagebox.askyesno("TwitchLite", "Desconectar Twitch? Tu chat y seguidos dejan de estar disponibles."):
+                for k in ("twitch_access_token", "twitch_refresh_token",
+                          "twitch_expires_at", "twitch_user_id", "twitch_login"):
+                    cfg.pop(k, None)
+                save_config(cfg)
+                close_chat()
+                chat_var.set(False)
+                update_twitch_button()
+                log("Twitch desconectado.")
+            return
+        if state.get("twitch_login_running"):
+            set_status("Ya hay un login de Twitch en curso: revisa el navegador.")
+            return
+        client_id = cfg.get("twitch_client_id", "")
+        client_secret = cfg.get("twitch_client_secret", "")
+        if not client_id or not client_secret:
+            from tkinter import simpledialog
+            client_id = simpledialog.askstring(
+                "TwitchLite",
+                "Client-ID de tu app de Twitch (dev.twitch.tv/console)\n"
+                "Redirect URI a registrar: " + TWITCH_REDIRECT_URI,
+                parent=root)
+            if not client_id:
+                return
+            client_secret = simpledialog.askstring(
+                "TwitchLite", "Client Secret de tu app de Twitch:", show="*", parent=root)
+            if not client_secret:
+                return
+            cfg["twitch_client_id"] = client_id.strip()
+            cfg["twitch_client_secret"] = client_secret.strip()
+            save_config(cfg)
+            client_id = cfg["twitch_client_id"]
+            client_secret = cfg["twitch_client_secret"]
+        state["twitch_login_running"] = True
+        set_status("Esperando autorización de Twitch en el navegador...")
+
+        def worker():
+            try:
+                import secrets as _secrets
+                from http.server import BaseHTTPRequestHandler, HTTPServer
+                stateval = _secrets.token_urlsafe(16)
+                auth_url = ("https://id.twitch.tv/oauth2/authorize?response_type=code"
+                            f"&client_id={urllib.parse.quote(client_id)}"
+                            f"&redirect_uri={urllib.parse.quote(TWITCH_REDIRECT_URI, safe='')}"
+                            f"&scope={urllib.parse.quote(TWITCH_SCOPES, safe='')}"
+                            f"&state={urllib.parse.quote(stateval)}&force_verify=true")
+                result = {}
+
+                class Handler(BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_GET(self):
+                        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                        result.update({k: v[0] for k, v in qs.items()})
+                        body = ("<html><body style='font-family:sans-serif;background:#0e0e10;"
+                                "color:#efeff1;text-align:center;padding-top:15vh'>"
+                                "<h1>Listo</h1><p>Volvé a TwitchLite.</p></body></html>").encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                events.put(("twitch_code",
+                            ("Autorizá TwitchLite en el navegador que se abrió (si no se abrió, entrá a la URL del Registro).",
+                             auth_url)))
+                server = HTTPServer(("127.0.0.1", 17533), Handler)
+                server.timeout = 1
+                deadline = time.time() + 300
+                while time.time() < deadline and "code" not in result and "error" not in result:
+                    server.handle_request()
+                try:
+                    server.server_close()
+                except Exception:
+                    pass
+                if result.get("state") and result["state"] != stateval:
+                    raise TwitchLiteError("state no coincide (posible suplantación)")
+                if result.get("error"):
+                    _desc = result.get("error_description") or result["error"]
+                    raise TwitchLiteError(
+                        f"{_desc} (registrá exactamente {TWITCH_REDIRECT_URI} "
+                        "en los OAuth Redirect URLs de tu app de Twitch)")
+                code = result.get("code")
+                if not code:
+                    raise TwitchLiteError("Tiempo de espera agotado (5 min)")
+                tok = _twitch_post_form("https://id.twitch.tv/oauth2/token", {
+                    "client_id": client_id, "client_secret": client_secret,
+                    "grant_type": "authorization_code", "code": code,
+                    "redirect_uri": TWITCH_REDIRECT_URI})
+                cfg["twitch_access_token"] = tok.get("access_token", "")
+                if tok.get("refresh_token"):
+                    cfg["twitch_refresh_token"] = tok["refresh_token"]
+                cfg["twitch_expires_at"] = time.time() + int(tok.get("expires_in") or 0)
+                try:
+                    _fill_twitch_user(cfg["twitch_access_token"])
+                except Exception:
+                    pass
+                save_config(cfg)
+                events.put(("twitch_logged", cfg.get("twitch_login") or "conectado"))
+            except Exception as e:
+                events.put(("log", f"Login de Twitch: {e}"))
+                events.put(("status", "Error en el login de Twitch (ver Registro)."))
+            finally:
+                events.put(("twitch_login_idle", None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def load_followed():
+        if not cfg.get("twitch_access_token") and not cfg.get("twitch_refresh_token"):
+            set_status("Conectá Twitch primero (botón Conectar Twitch).")
+            return
+        set_status("Cargando tus seguidos en vivo...")
+
+        def worker():
+            try:
+                access = ensure_twitch_token()
+                if not access:
+                    events.put(("status", "Tu sesión de Twitch venció: conectá de nuevo."))
+                    return
+                uid = cfg.get("twitch_user_id") or ""
+                if not uid:
+                    _fill_twitch_user(access)
+                    uid = cfg.get("twitch_user_id") or ""
+                data = twitch_helix(f"streams/followed?user_id={uid}&first=100", access,
+                                   client_id=cfg.get("twitch_client_id") or CLIENT_ID)
+                events.put(("follows", data if isinstance(data, list) else []))
+            except Exception as e:
+                events.put(("status", f"Error cargando seguidos: {e}"))
+                events.put(("log", f"Seguidos: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _chat_append(parts):
+        txt = state.get("chat_text")
+        if not txt:
+            return
+        try:
+            follow = txt.yview()[1] >= 0.99
+        except Exception:
+            follow = True
+        try:
+            txt.configure(state="normal")
+            for kind, val, tag in parts:
+                if kind == "img":
+                    img = state.get("emote_imgs", {}).get(val)
+                    if img:
+                        txt.image_create("end", image=img)
+                    else:
+                        txt.insert("end", tag or val)
+                elif tag:
+                    txt.insert("end", val, tag)
+                else:
+                    txt.insert("end", val)
+            try:
+                lines = int(txt.index("end-1c").split(".")[0])
+                if lines > 300:
+                    txt.delete("1.0", f"{lines - 300}.0")
+            except Exception:
+                pass
+            txt.configure(state="disabled")
+            if follow:
+                txt.see("end")
+        except Exception:
+            pass
+
+    def _chat_system(text):
+        _chat_append([("text", text + "\n", "sys")])
+
+    def render_chat_msg(payload):
+        user = payload.get("user") or "?"
+        color = payload.get("color") or ""
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", color or ""):
+            color = "#adadb8"
+        txt = state.get("chat_text")
+        if not txt:
+            return
+        tagname = "u_" + re.sub(r"[^A-Za-z0-9]", "_", user)
+        if tagname not in state.get("chat_tags", set()):
+            try:
+                txt.tag_configure(tagname, foreground=color)
+                state["chat_tags"].add(tagname)
+            except Exception:
+                tagname = ""
+        parts = [("text", f"{user}: ", tagname)]
+        emote_map = state.get("emote_map") or {}
+
+        def schedule_fetch(key, spec):
+            if key in state.get("emote_inflight", set()) \
+                    or key in state.get("emote_failed", set()) \
+                    or key in (state.get("emote_imgs") or {}):
+                return
+            state["emote_inflight"].add(key)
+
+            def fetch_img(k=key, sp=spec):
+                data = fetch_emote_image(sp)
+                events.put(("emote_img", (k, data)))
+
+            threading.Thread(target=fetch_img, daemon=True).start()
+
+        def add_text_segment(seg):
+            # Emotes 7TV/BTTV/FFZ: palabra completa que existe en el mapa.
+            for i, tok in enumerate(seg.split(" ")):
+                if i:
+                    parts.append(("text", " ", ""))
+                spec = emote_map.get(tok)
+                if spec and tok in (state.get("emote_imgs") or {}):
+                    parts.append(("img", tok, tok))
+                else:
+                    parts.append(("text", tok, ""))
+                    if spec:
+                        schedule_fetch(tok, spec)
+
+        text = payload.get("text") or ""
+        ranges = []
+        for pair in (payload.get("emotes") or "").split("/"):
+            if not pair:
+                continue
+            eid, _, poss = pair.partition(":")
+            for one in poss.split(","):
+                if "-" in one:
+                    a_s, _, b_s = one.partition("-")
+                    try:
+                        ranges.append((int(a_s), int(b_s) + 1, eid))
+                    except Exception:
+                        pass
+        ranges.sort()
+        if ranges:
+            pos = 0
+            for a, b, eid in ranges:
+                if a < pos or a > len(text):
+                    continue
+                b = min(b, len(text))
+                if a > pos:
+                    add_text_segment(text[pos:a])
+                label = text[a:b]
+                key = f"twitch:{eid}"
+                if key in (state.get("emote_imgs") or {}):
+                    parts.append(("img", key, label))
+                else:
+                    parts.append(("text", label, ""))
+                    schedule_fetch(key, ("twitch", eid))
+                pos = b
+            if pos < len(text):
+                add_text_segment(text[pos:])
+        else:
+            add_text_segment(text)
+        parts.append(("text", "\n", ""))
+        _chat_append(parts)
+        badges = payload.get("badges") or ""
+        login = (payload.get("login") or user).lower()
+        if login and login == (cfg.get("twitch_login") or "").lower() \
+                and ("moderator" in badges or "broadcaster" in badges) \
+                and not state.get("chat_is_mod"):
+            state["chat_is_mod"] = True
+            _chat_system("* Sos moderador en este canal: /ban y /timeout disponibles.")
+
+    def close_chat():
+        state["chat_on"] = False
+        sock = state.get("chat_sock")
+        state["chat_sock"] = None
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+        win = state.get("chat_win")
+        state["chat_win"] = None
+        state["chat_text"] = None
+        state["chat_entry"] = None
+        state["chat_channel"] = None
+        state["chat_is_mod"] = False
+        state["chat_broadcaster_id"] = None
+        if win:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def open_chat(channel=None):
+        channel = (channel or state.get("channel")
+                   or normalize_channel(channel_var.get()) or "").lower()
+        if not channel:
+            set_status("Escribí un canal de Twitch para abrir su chat.")
+            chat_var.set(False)
+            return
+        if state.get("chat_on") and state.get("chat_channel") == channel and state.get("chat_win"):
+            try:
+                state["chat_win"].lift()
+            except Exception:
+                pass
+            return
+        if state.get("chat_on"):
+            close_chat()
+        win = tk.Toplevel(root)
+        win.title(f"Chat - {channel}")
+        win.geometry("440x540")
+        win.configure(bg="#0e0e10")
+        txt = tk.Text(win, bg="#0e0e10", fg="#efeff1", insertbackground="#efeff1",
+                      relief="flat", font=("Consolas", 10), state="disabled", wrap="word")
+        txt.pack(fill="both", expand=True, padx=8, pady=(8, 4))
+        txt.tag_configure("sys", foreground="#7c7c85")
+        row = tk.Frame(win, bg="#0e0e10")
+        row.pack(fill="x", padx=8, pady=(0, 8))
+        entry = tk.Entry(row, bg="#18181b", fg="#efeff1", insertbackground="#efeff1",
+                         relief="flat", font=("Segoe UI", 11))
+        entry.pack(side="left", fill="x", expand=True)
+        tk.Button(row, text="Enviar", fg="white", bg="#9146ff", activebackground="#772ce8",
+                  activeforeground="white", relief="flat", font=("Segoe UI", 9, "bold"),
+                  padx=12, pady=4, cursor="hand2", command=send_chat_msg).pack(side="left", padx=(8, 0))
+        state["chat_on"] = True
+        state["chat_win"] = win
+        state["chat_text"] = txt
+        state["chat_entry"] = entry
+        state["chat_channel"] = channel
+        state["chat_is_mod"] = False
+        state["chat_broadcaster_id"] = None
+        state["chat_tags"] = set()
+        win.protocol("WM_DELETE_WINDOW", lambda: (close_chat(), chat_var.set(False)))
+        entry.bind("<Return>", lambda _e: send_chat_msg())
+        _chat_system(f"* Conectando al chat de #{channel}...")
+
+        def worker():
+            access = ""
+            try:
+                access = ensure_twitch_token() or ""
+            except Exception:
+                access = ""
+            login = cfg.get("twitch_login") or ""
+            broadcaster_id = None
+            if access:
+                try:
+                    broadcaster_id = twitch_user_id_by_login(
+                        channel, access, client_id=cfg.get("twitch_client_id") or CLIENT_ID)
+                except Exception:
+                    broadcaster_id = None
+                if broadcaster_id:
+                    state["chat_broadcaster_id"] = broadcaster_id
+            try:
+                mapping = {}
+                mapping.update(fetch_bttv_emote_map(broadcaster_id))
+                mapping.update(fetch_ffz_emote_map(channel))
+                mapping.update(fetch_7tv_emote_map(broadcaster_id))
+                if mapping:
+                    events.put(("emote_map", mapping))
+            except Exception:
+                pass
+            sock = None
+            try:
+                ctx = ssl.create_default_context()
+                raw = socket.create_connection((TWITCH_IRC_HOST, TWITCH_IRC_PORT), timeout=15)
+                sock = ctx.wrap_socket(raw, server_hostname=TWITCH_IRC_HOST)
+                sock.settimeout(None)
+                state["chat_sock"] = sock
+
+                def sendline(s):
+                    sock.sendall((s + "\r\n").encode("utf-8"))
+
+                sendline(f"PASS oauth:{access}" if access else "PASS SCHMOOPIIE")
+                nick = login or f"justinfan{random.randint(10000, 99999)}"
+                sendline(f"NICK {nick}")
+                sendline("CAP REQ :twitch.tv/tags")
+                sendline("CAP REQ :twitch.tv/commands")
+                if access:
+                    sendline("CAP REQ :twitch.tv/membership")
+                sendline(f"JOIN #{channel}")
+                events.put(("chat_system",
+                            f"* Chat conectado a #{channel}"
+                            + (f" como {login}" if login else " (anónimo, solo lectura)")))
+                f = sock.makefile("r", encoding="utf-8", errors="replace")
+                while state.get("chat_on") and state.get("chat_channel") == channel:
+                    line = f.readline()
+                    if not line:
+                        break
+                    msg = _parse_irc_line(line)
+                    cmd = msg["command"]
+                    tags = msg["tags"]
+                    if cmd == "PING":
+                        sendline("PONG :tmi.twitch.tv")
+                    elif cmd == "PRIVMSG":
+                        events.put(("chat_msg", {
+                            "user": tags.get("display-name") or msg["user"],
+                            "login": msg["user"], "color": tags.get("color", ""),
+                            "text": msg["text"], "badges": tags.get("badges", ""),
+                            "emotes": tags.get("emotes", "")}))
+                    elif cmd == "CLEARCHAT":
+                        who = tags.get("target-user") or "?"
+                        dur = tags.get("ban-duration")
+                        events.put(("chat_system",
+                                    f"* {who} {'timeout ' + dur + 's' if dur else 'baneado'} en este canal"))
+                    elif cmd == "USERSTATE":
+                        badges = tags.get("badges", "")
+                        if tags.get("mod") == "1" or "moderator" in badges or "broadcaster" in badges:
+                            events.put(("chat_userstate", True))
+                    elif cmd == "NOTICE" and msg["text"]:
+                        events.put(("chat_system", f"* {msg['text']}"))
+            except Exception as e:
+                if state.get("chat_on"):
+                    events.put(("chat_system", f"* Chat: error de conexión ({e})"))
+            finally:
+                try:
+                    if sock:
+                        sock.close()
+                except Exception:
+                    pass
+                events.put(("chat_closed", channel))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def toggle_chat():
+        if chat_var.get():
+            open_chat()
+        else:
+            close_chat()
+
+    def _do_ban_worker(channel, target, seconds):
+        try:
+            access = ensure_twitch_token()
+            if not access:
+                events.put(("chat_system", "* Sin login de Twitch: no puedo banear."))
+                return
+            broadcaster_id = state.get("chat_broadcaster_id") \
+                or twitch_user_id_by_login(channel, access,
+                                           client_id=cfg.get("twitch_client_id") or CLIENT_ID)
+            moderator_id = cfg.get("twitch_user_id") or ""
+            if not moderator_id:
+                _fill_twitch_user(access)
+                moderator_id = cfg.get("twitch_user_id") or ""
+            target_id = twitch_user_id_by_login(target, access,
+                                                client_id=cfg.get("twitch_client_id") or CLIENT_ID)
+            if not broadcaster_id or not moderator_id or not target_id:
+                events.put(("chat_system", f"* No encontré al usuario {target} o al canal."))
+                return
+            data = {"user_id": target_id}
+            if seconds:
+                data["duration"] = int(seconds)
+            twitch_helix(f"moderation/bans?broadcaster_id={broadcaster_id}&moderator_id={moderator_id}",
+                         access, method="POST", body={"data": data},
+                         client_id=cfg.get("twitch_client_id") or CLIENT_ID)
+            events.put(("chat_system",
+                        f"* {'Timeout ' + str(seconds) + 's' if seconds else 'Ban'} aplicado a {target}"))
+        except Exception as e:
+            events.put(("chat_system", f"* Error al banear: {e}"))
+
+    def send_chat_msg():
+        entry = state.get("chat_entry")
+        if not entry:
+            return
+        try:
+            text = entry.get().strip()
+        except Exception:
+            return
+        if not text:
+            return
+        channel = state.get("chat_channel") or ""
+        low = text.lower()
+        if low.startswith("/ban ") or low.startswith("/timeout "):
+            parts = text.split()
+            cmd = parts[0].lower()
+            if len(parts) < 2:
+                _chat_system("* Uso: /ban usuario  |  /timeout usuario segundos")
+                return
+            target = parts[1].lstrip("@")
+            seconds = None
+            if cmd == "/timeout":
+                seconds = 600
+                if len(parts) > 2 and parts[2].isdigit():
+                    seconds = int(parts[2])
+            entry.delete(0, "end")
+            if not state.get("chat_is_mod"):
+                _chat_system("* No tenés badge de moderador en este canal: el comando no va a funcionar.")
+                return
+            threading.Thread(target=_do_ban_worker,
+                             args=(channel, target, seconds), daemon=True).start()
+            return
+        entry.delete(0, "end")
+        sock = state.get("chat_sock")
+        if not sock or not state.get("chat_on"):
+            _chat_system("* Chat no conectado todavía.")
+            return
+        try:
+            sock.sendall(f"PRIVMSG #{channel} :{text}\r\n".encode("utf-8"))
+        except Exception as e:
+            _chat_system(f"* Error enviando: {e}")
+
     def set_mode(m):
         mode_var.set(m)
         is_yt = m == "youtube"
-        btn_mode_twitch.configure(bg="#9146ff" if not is_yt else "#2f2f35",
-                                  fg="white" if not is_yt else "#efeff1")
-        btn_mode_yt.configure(bg="#9146ff" if is_yt else "#2f2f35",
-                              fg="white" if is_yt else "#efeff1")
+        for btn, active in ((btn_mode_twitch, m == "twitch"),
+                            (btn_mode_yt, is_yt)):
+            btn.configure(bg="#9146ff" if active else "#2f2f35",
+                          fg="white" if active else "#efeff1")
         channel_label.configure(
             text="Buscar en YouTube o pegar link:" if is_yt else "Canal de Twitch:")
         hint_label.configure(
@@ -682,11 +1256,16 @@ def build_gui(autoplay=None):
             text="Modo YouTube: yt-dlp + mpv · Conectar para suscripciones y sugerencias reales"
             if is_yt else mode_text)
         if is_yt:
+            twitch_acct_row.pack_forget()
             yt_sub_row.pack(fill="x", padx=16, pady=(8, 0), before=log_box)
             yt_list_frame.pack(fill="x", padx=16, pady=(6, 0), before=log_box)
         else:
             yt_sub_row.pack_forget()
-            yt_list_frame.pack_forget()
+            twitch_acct_row.pack(fill="x", padx=16, pady=(8, 0), before=log_box)
+            if state.get("follows"):
+                yt_list_frame.pack(fill="x", padx=16, pady=(6, 0), before=log_box)
+            else:
+                yt_list_frame.pack_forget()
 
     def update_yt_button():
         if cfg.get("youtube_refresh_token"):
@@ -968,6 +1547,8 @@ for it in items:
         threading.Thread(
             target=play_worker, args=(channel, quality_label, sl_chain, target),
             daemon=True).start()
+        if chat_var.get():
+            open_chat(channel)
 
     def on_stop():
         state["yt_queue"] = []
@@ -979,6 +1560,11 @@ for it in items:
     def on_close():
         if state["proc"] is not None:
             kill_tree(state["proc"])
+        try:
+            cfg["window_geometry"] = root.geometry()
+            save_config(cfg)
+        except Exception:
+            pass
         root.destroy()
 
     def _drain_events_impl():
@@ -1029,6 +1615,15 @@ for it in items:
                     if gen is not None and gen != state.get("yt_gen"):
                         continue  # respuesta vieja: una busqueda mas nueva ya la reemplazo
                     state["yt_results"] = results
+                    try:
+                        style.configure("Treeview", rowheight=72)
+                        yt_list.configure(height=6)
+                        yt_list.column("#0", stretch=True)
+                        yt_list.column("title", width=100, stretch=False)
+                        yt_list.heading("#0", text="Video")
+                        yt_list.heading("title", text="")
+                    except Exception:
+                        pass
                     for _iid in yt_list.get_children():
                         yt_list.delete(_iid)
                     state["thumb_cache"] = {}
@@ -1062,6 +1657,83 @@ for it in items:
                         iid = state.get("yt_iids", {}).get(vid)
                         if iid and yt_list.exists(iid):
                             yt_list.item(iid, image=img)
+                elif kind == "twitch_code":
+                    msg_text, uri = payload
+                    set_status("Autorizá TwitchLite en el navegador...")
+                    log(msg_text)
+                    log(uri)
+                    webbrowser.open(uri)
+                elif kind == "twitch_logged":
+                    update_twitch_button()
+                    set_status(f"Twitch conectado: {payload}")
+                    log(f"Login de Twitch OK: {payload}")
+                elif kind == "twitch_login_idle":
+                    state["twitch_login_running"] = False
+                elif kind == "follows":
+                    state["follows"] = payload or []
+                    for _iid in yt_list.get_children():
+                        yt_list.delete(_iid)
+                    for idx, it in enumerate(state["follows"]):
+                        _name = (it.get("broadcaster_name") or it.get("user_name")
+                                 or it.get("broadcaster_login") or it.get("user_login") or "?")
+                        _title = (it.get("title") or "")[:90]
+                        _game = it.get("game_name") or ""
+                        _viewers = it.get("viewer_count")
+                        _suf = f" ({_viewers} espectadores)" if _viewers is not None else ""
+                        _game_suf = f" · {_game}" if _game else ""
+                        yt_list.insert("", "end", iid=f"tw{idx}", text=_name,
+                                       values=(f"{_title}{_game_suf}{_suf}",))
+                    try:
+                        style.configure("Treeview", rowheight=30)
+                        yt_list.configure(height=5)
+                        yt_list.column("#0", width=190, minwidth=140, stretch=False)
+                        yt_list.column("title", width=420, stretch=True)
+                        yt_list.heading("#0", text="Canal")
+                        yt_list.heading("title", text="Stream en vivo")
+                    except Exception:
+                        pass
+                    if mode_var.get() == "twitch":
+                        yt_list_frame.pack(fill="x", padx=16, pady=(6, 0), before=log_box)
+                    set_status(f"Seguidos en vivo: {len(state['follows'])}")
+                elif kind == "emote_map":
+                    state["emote_map"] = payload or {}
+                    _chat_system(f"* Emotes cargados: {len(state['emote_map'])} (7TV/BTTV/FFZ)")
+                elif kind == "emote_img":
+                    _name, _data = payload
+                    try:
+                        state["emote_inflight"].discard(_name)
+                    except Exception:
+                        pass
+                    if _data:
+                        try:
+                            _img = tk.PhotoImage(data=_data)
+                            imgs = state.setdefault("emote_imgs", {})
+                            imgs[_name] = _img
+                            order = state.setdefault("emote_order", [])
+                            order.append(_name)
+                            while len(order) > 200:
+                                _old = order.pop(0)
+                                imgs.pop(_old, None)
+                        except Exception:
+                            pass
+                    else:
+                        state.setdefault("emote_failed", set()).add(_name)
+                elif kind == "chat_msg":
+                    render_chat_msg(payload)
+                elif kind == "chat_system":
+                    _chat_system(payload)
+                elif kind == "chat_userstate":
+                    if payload and not state.get("chat_is_mod"):
+                        state["chat_is_mod"] = True
+                        _chat_system("* Sos moderador en este canal: /ban y /timeout disponibles.")
+                elif kind == "chat_closed":
+                    if state.get("chat_channel") == payload:
+                        state["chat_on"] = False
+                        state["chat_sock"] = None
+                        try:
+                            chat_var.set(False)
+                        except Exception:
+                            pass
                 elif kind == "yt_login_idle":
                     state["yt_login_running"] = False
                 elif kind == "update_idle":
@@ -1120,11 +1792,30 @@ for it in items:
     update_btn.configure(command=on_update)
     btn_mode_twitch.configure(command=lambda: set_mode("twitch"))
     btn_mode_yt.configure(command=lambda: set_mode("youtube"))
+    btn_twitch_connect.configure(command=on_twitch_connect)
+    btn_follows.configure(command=load_followed)
+    btn_chat_check.configure(command=toggle_chat)
     btn_yt_connect.configure(command=on_yt_connect)
     btn_yt_subs.configure(command=load_yt_subscriptions)
     btn_yt_sugg.configure(command=load_yt_suggestions)
 
     def on_yt_double(_e):
+        if mode_var.get() == "twitch":
+            sel_tw = yt_list.selection()
+            if sel_tw and sel_tw[0].startswith("tw"):
+                try:
+                    idx_tw = int(sel_tw[0][2:])
+                except ValueError:
+                    return
+                follows = state.get("follows") or []
+                if 0 <= idx_tw < len(follows):
+                    login_tw = (follows[idx_tw].get("broadcaster_login")
+                                or follows[idx_tw].get("user_login") or "")
+                    if login_tw:
+                        channel_var.set(login_tw)
+                        channel_box.set(login_tw)
+                        on_play()
+            return
         sel = yt_list.selection()
         if sel and state.get("yt_results"):
             iid = sel[0]
@@ -1151,6 +1842,7 @@ for it in items:
 
     root.protocol("WM_DELETE_WINDOW", on_close)
     update_yt_button()
+    update_twitch_button()
     root.after(120, drain_events)
     if autoplay:
         root.after(400, on_play)
@@ -1700,6 +2392,248 @@ def write_update_helper(target_dir):
 # --------------------------------------------------------------------------
 # Diagnostico por consola:  python TwitchLite.pyw --test <canal>
 # --------------------------------------------------------------------------
+def _http_error_message(e):
+    try:
+        raw = e.read().decode("utf-8", "replace")
+        err = json.loads(raw)
+        return err.get("message") or err.get("error") or str(e), err
+    except Exception:
+        return str(e), {}
+
+
+def _twitch_post_form(url, data):
+    body = urllib.parse.urlencode(data).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body,
+        headers={"User-Agent": USER_AGENT, "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        msg, err = _http_error_message(e)
+        code = err.get("error", "")
+        raise TwitchLiteError(f"{code}: {msg}" if code else msg) from e
+
+
+def twitch_validate_token(access):
+    req = urllib.request.Request(
+        "https://id.twitch.tv/oauth2/validate",
+        headers={"Authorization": f"OAuth {access}", "User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def twitch_refresh_token(refresh, client_id=None, client_secret=""):
+    data = {"client_id": client_id or CLIENT_ID,
+            "grant_type": "refresh_token", "refresh_token": refresh}
+    if client_secret:
+        data["client_secret"] = client_secret
+    return _twitch_post_form("https://id.twitch.tv/oauth2/token", data)
+
+
+def twitch_helix(path, access, method="GET", body=None, client_id=None):
+    # El Client-Id debe ser el de la app que emitió el token (si no: "do not match").
+    headers = {"Client-Id": client_id or CLIENT_ID, "Authorization": f"Bearer {access}",
+               "User-Agent": USER_AGENT}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request("https://api.twitch.tv/helix/" + path,
+                                 data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            payload = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        msg, _err = _http_error_message(e)
+        raise TwitchLiteError(msg) from e
+    return payload.get("data", payload)
+
+
+def twitch_user_id_by_login(login, access, client_id=None):
+    data = twitch_helix(f"users?login={urllib.parse.quote(login)}", access, client_id=client_id)
+    if isinstance(data, list) and data:
+        return data[0].get("id")
+    return None
+
+
+def _parse_irc_line(line):
+    line = line.rstrip("\r\n")
+    tags = {}
+    if line.startswith("@"):
+        raw, _, line = line[1:].partition(" ")
+        for part in raw.split(";"):
+            k, _, v = part.partition("=")
+            v = (v.replace("\\s", " ").replace("\\n", "\n")
+                 .replace("\\:", ";").replace("\\\\", "\\"))
+            tags[k] = v
+    prefix = ""
+    if line.startswith(":"):
+        prefix, _, line = line[1:].partition(" ")
+    trailing = ""
+    if " :" in line:
+        line, _, trailing = line.partition(" :")
+    parts = line.split()
+    return {"tags": tags, "prefix": prefix,
+            "command": parts[0] if parts else "", "params": parts[1:],
+            "text": trailing.strip(), "user": prefix.split("!")[0] if prefix else ""}
+
+
+def _seven_tv_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
+                                                "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def fetch_7tv_emote_map(broadcaster_id):
+    mapping = {}
+    try:
+        g = _seven_tv_get(f"{SEVEN_TV_API}/emote-sets/global")
+        for e in g.get("emotes") or []:
+            if e.get("name") and e.get("id"):
+                mapping[e["name"]] = ("7tv", e["id"])
+    except Exception:
+        pass
+    if broadcaster_id:
+        try:
+            u = _seven_tv_get(f"{SEVEN_TV_API}/users/twitch/{broadcaster_id}")
+            eset = u.get("emote_set") or {}
+            set_id = eset.get("id") or u.get("emote_set_id")
+            if set_id:
+                s = _seven_tv_get(f"{SEVEN_TV_API}/emote-sets/{set_id}")
+                for e in s.get("emotes") or []:
+                    if e.get("name") and e.get("id"):
+                        mapping[e["name"]] = ("7tv", e["id"])
+        except Exception:
+            pass
+    return mapping
+
+
+
+def _download_bytes(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _webp_first_frame_png(webp_bytes):
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(webp_bytes))
+        try:
+            im.seek(0)
+        except Exception:
+            pass
+        if im.mode not in ("RGBA", "RGB"):
+            im = im.convert("RGBA")
+        out = io.BytesIO()
+        im.save(out, format="PNG")
+        return out.getvalue()
+    except Exception:
+        return None
+
+
+def _image_bytes_from_url(url):
+    data = _download_bytes(url)
+    if not data:
+        return None
+    if data[:3] == b"GIF" or data[:4] == b"\x89PNG":
+        return data
+    if data[:4] == b"RIFF":
+        return _webp_first_frame_png(data)
+    return data
+
+
+def fetch_7tv_image_bytes(emote_id):
+    # GIF directo si existe (Tk lo muestra sin Pillow). La mayoria de 7TV es WebP:
+    # en ese caso se convierte el primer frame a PNG con Pillow (import perezoso).
+    for ext in ("1x.gif", "1x.webp"):
+        try:
+            data = _image_bytes_from_url(f"https://cdn.7tv.app/emote/{emote_id}/{ext}")
+            if data:
+                return data
+        except Exception:
+            continue
+    return None
+
+
+def fetch_bttv_emote_map(broadcaster_id):
+    mapping = {}
+    try:
+        data = _seven_tv_get("https://api.betterttv.net/3/cached/emotes/global")
+        for e in data or []:
+            if e.get("code") and e.get("id"):
+                mapping[e["code"]] = ("bttv", e["id"])
+    except Exception:
+        pass
+    if broadcaster_id:
+        try:
+            u = _seven_tv_get(f"https://api.betterttv.net/3/cached/users/twitch/{broadcaster_id}")
+            for key in ("channelEmotes", "sharedEmotes"):
+                for e in u.get(key) or []:
+                    if e.get("code") and e.get("id"):
+                        mapping[e["code"]] = ("bttv", e["id"])
+        except Exception:
+            pass
+    return mapping
+
+
+def fetch_ffz_emote_map(login):
+    mapping = {}
+
+    def add_set(obj):
+        for e in (obj or {}).get("emoticons") or []:
+            if e.get("name") and e.get("id") is not None:
+                mapping[e["name"]] = ("ffz", str(e["id"]))
+
+    try:
+        add_set(_seven_tv_get("https://api.frankerfacez.com/v1/set/3").get("set"))
+    except Exception:
+        pass
+    if login:
+        try:
+            room = _seven_tv_get(
+                f"https://api.frankerfacez.com/v1/room/{urllib.parse.quote(login)}")
+            for sid, sobj in (room.get("sets") or {}).items():
+                if isinstance(sobj, dict) and sobj.get("emoticons"):
+                    add_set(sobj)
+                else:
+                    try:
+                        add_set(_seven_tv_get(
+                            f"https://api.frankerfacez.com/v1/set/{sid}").get("set"))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return mapping
+
+
+def fetch_emote_image(spec):
+    try:
+        source, eid = spec
+    except Exception:
+        source, eid = "7tv", spec
+    try:
+        if source == "bttv":
+            for ext in ("1x.png", "1x.webp"):
+                try:
+                    data = _image_bytes_from_url(f"https://cdn.betterttv.net/emote/{eid}/{ext}")
+                    if data:
+                        return data
+                except Exception:
+                    continue
+            return None
+        if source == "ffz":
+            return _image_bytes_from_url(f"https://cdn.frankerfacez.com/emoticon/{eid}/1")
+        if source == "twitch":
+            return _image_bytes_from_url(
+                f"https://static-cdn.jtvnw.net/emoticons/v2/{eid}/default/dark/1.0")
+        return fetch_7tv_image_bytes(eid)
+    except Exception:
+        return None
+
 def run_test(channel):
     channel = normalize_channel(channel)
     if not channel:

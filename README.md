@@ -52,13 +52,19 @@ Si `instalar.bat` no puede instalar mpv, descárgalo desde <https://mpv.io> y vu
 - Nada de esto es garantía eterna: Twitch cambia su API de vez en cuando. Si un día
   deja de funcionar, actualiza con `python -m pip install -U streamlink` y reintenta.
 
-## Sin navegador, sin cuenta
+## Sin navegador, cuenta opcional
 
-- El video se reproduce en mpv; **no necesitas abrir Chrome/Edge/Firefox** ni iniciar sesión.
-  La app no guarda contraseñas ni pide tu cuenta de Twitch.
-- No incluye chat a propósito: leer el chat anónimo ya no es posible sin cuenta, y
-  mantenerlo abierto consume RAM/CPU que aquí se ahorran. Si quieres chatear,
-  usa el botón «Abrir en Twitch ↗» de la ventana (solo abre la página si tú lo pulsas).
+- El video se reproduce en mpv; **no necesitas abrir Chrome/Edge/Firefox** para mirar videos.
+- **Conectar Twitch** (opcional): la app te pide el Client-ID/Secret de tu propia app en
+  `dev.twitch.tv/console` (Redirect URI: `http://localhost:17533`) y guarda los tokens
+  solo en `twitchlite_config.json` de esta carpeta. Con sesión puedes ver **Seguidos en
+  vivo** y abrir el chat del canal actual.
+- **Chat en vivo** (opcional, apagado por defecto): ventana de chat con emotes de 7TV,
+  BTTV, FFZ y nativos de Twitch. Si tienes insignia de moderador en el canal, también
+  están `/ban usuario` y `/timeout usuario segundos`. Sin cuenta, el chat entra anónimo
+  en modo de solo lectura.
+- Sin cuenta todo lo demás funciona igual: escribes un canal y a reproducir. La ventana
+  principal recuerda su tamaño entre sesiones.
 
 ## Solución de problemas
 
