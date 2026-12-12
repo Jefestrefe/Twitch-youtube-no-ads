@@ -22,12 +22,12 @@ Si `instalar.bat` no puede instalar mpv, descárgalo desde <https://mpv.io> y vu
 ## Uso
 
 - Doble clic en **`Iniciar_TwitchLite.bat`** (o en el acceso directo **TwitchLite** del Escritorio).
-- Escribe el nombre del canal — `shroud`, `@shroud` o `twitch.tv/shroud` — y pulsa **▶ Reproducir** (o Enter).
+- Escribe el nombre del canal — `calco3000`, `@calco3000` o `twitch.tv/calco3000` — y pulsa **▶ Reproducir** (o Enter).
 - Elige la calidad: mejor automática, 1080p60, 720p60, **480p/360p para ahorrar aún más** o **solo audio** (ideal para escuchar directos y gastar casi nada).
 - Tus últimos canales quedan en el desplegable: doble clic para reproducirlos al instante.
 - **■ Detener** cierra el reproductor. La ventana principal se puede cerrar sin dejar procesos colgados.
 - También puedes crear un acceso directo con argumento para abrir un canal concreto:
-  `pythonw TwitchLite.pyw shroud`
+  `pythonw TwitchLite.pyw calco3000`
 
 ### Controles dentro del video (mpv)
 | Tecla | Acción |
@@ -69,7 +69,7 @@ Si `instalar.bat` no puede instalar mpv, descárgalo desde <https://mpv.io> y vu
 | Se ve pero con anuncios | Estás en modo directo: ejecuta `instalar.bat` para activar el filtro de Streamlink. |
 | Error al pedir el token | Twitch rotó su Client-ID/hash: `python -m pip install -U streamlink` y/o usa el modo Streamlink. |
 | Forzar el modo directo (diagnóstico) | `set TWITCHLITE_FORCE_DIRECT=1` antes de iniciar (salta Streamlink, usa solo mpv). |
-| Comprobar el modo directo por consola | `python TwitchLite.pyw --test shroud` (lista calidades y elige la mejor). |
+| Comprobar el modo directo por consola | `python TwitchLite.pyw --test calco3000` (lista calidades y elige la mejor). |
 
 ## YouTube en TwitchLite (PC)
 

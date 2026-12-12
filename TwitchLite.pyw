@@ -21,7 +21,7 @@ muy por debajo de una pestaña de Twitch en Chrome (600 MB+).
 
 Uso normal: doble clic en Iniciar_TwitchLite.bat
 Diagnostico por consola:
-    python TwitchLite.pyw --test shroud
+    python TwitchLite.pyw --test calco3000
 """
 
 import base64
@@ -91,7 +91,7 @@ class ChannelOffline(TwitchLiteError):
 # Utilidades: canal, busqueda de ejecutables
 # --------------------------------------------------------------------------
 def normalize_channel(text):
-    """Acepta 'shroud', '@shroud', 'twitch.tv/shroud', URL completa..."""
+    """Acepta 'calco3000', '@calco3000', 'twitch.tv/calco3000', URL completa..."""
     if not text:
         return None
     t = text.strip()
@@ -379,7 +379,7 @@ def build_gui(autoplay=None):
                                font=("Segoe UI", 11), width=48)
     channel_box.pack(fill="x", pady=(4, 0))
     channel_box.focus_set()
-    hint_label = tk.Label(root, text="Vale el nombre (shroud), @shroud o la URL completa (twitch.tv/shroud).",
+    hint_label = tk.Label(root, text="Vale el nombre (calco3000), @calco3000 o la URL completa (twitch.tv/calco3000).",
                           fg="#7c7c85", bg="#0e0e10", font=("Segoe UI", 8))
     hint_label.pack(anchor="w", padx=16)
 
@@ -677,7 +677,7 @@ def build_gui(autoplay=None):
         hint_label.configure(
             text="Escribe una busqueda y Enter, o pega un link de YouTube. Doble clic en un resultado para verlo."
             if is_yt else
-            "Vale el nombre (shroud), @shroud o la URL completa (twitch.tv/shroud).")
+            "Vale el nombre (calco3000), @calco3000 o la URL completa (twitch.tv/calco3000).")
         mode_label.configure(
             text="Modo YouTube: yt-dlp + mpv · Conectar para suscripciones y sugerencias reales"
             if is_yt else mode_text)
@@ -952,7 +952,7 @@ for it in items:
             messagebox.showwarning(
                 "TwitchLite",
                 "Escribe un nombre de canal valido.\n"
-                "Ejemplo: shroud  (o pega la URL twitch.tv/shroud)")
+                "Ejemplo: calco3000  (o pega la URL twitch.tv/calco3000)")
             channel_box.focus_set()
             return
         if state["playing"]:
@@ -1747,7 +1747,7 @@ def main():
         idx = sys.argv.index("--test")
         channel = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else ""
         sys.exit(run_test(channel))
-    # Uso: TwitchLite.pyw shroud   -> abre la ventana y reproduce ese canal
+    # Uso: TwitchLite.pyw calco3000   -> abre la ventana y reproduce ese canal
     autoplay = normalize_channel(sys.argv[1]) if len(sys.argv) > 1 else None
     if len(sys.argv) > 1 and not autoplay:
         build_gui()
