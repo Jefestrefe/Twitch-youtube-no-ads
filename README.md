@@ -26,8 +26,10 @@ Si `instalar.bat` no puede instalar mpv, descárgalo desde <https://mpv.io> y vu
 - Elige la calidad: mejor automática, 1080p60, 720p60, **480p/360p para ahorrar aún más** o **solo audio** (ideal para escuchar directos y gastar casi nada).
 - Tus últimos canales quedan en el desplegable: doble clic para reproducirlos al instante.
 - **■ Detener** cierra el reproductor. La ventana principal se puede cerrar sin dejar procesos colgados.
+- En la sección Twitch también puedes pegar un **link de VOD** (`twitch.tv/videos/...`, con `t=1h30m` si quieres empezar en un punto concreto): se reproduce con Streamlink (o en modo directo) igual que un directo, y respeta la marca de tiempo.
+- Con la casilla **Barra de progreso en VOD** activada, el VOD se reproduce en modo directo con la barra deslizable de mpv para adelantar/retroceder a cualquier punto — a cambio, Twitch puede insertar anuncios en modo directo. Sin esa casilla, por Streamlink no se puede buscar más allá de lo ya descargado (la tubería es secuencial) y se mantiene el modo sin anuncios.
 - **↻ Actualizar stream** reconecta la reproducción actual (en directos va al borde en vivo; sirve también tras pausar mucho rato un directo de YouTube).
-- **Velocidad** 1x/1.25x/1.5x/2x: a 2x alcanzas el borde en vivo en la mitad del delay acumulado. **Latencia mínima en Twitch** (casilla, solo en la sección Twitch): borde en vivo 1 y caché de 1 s — menos delay, más riesgo de cortes.
+- **Velocidad** 1x/1.25x/1.5x/2x: a 2x alcanzas el borde en vivo en la mitad del delay acumulado, y al llegar (primer corte por falta de caché) la velocidad vuelve sola a 1x para seguir con delay mínimo. **Latencia mínima en Twitch** (casilla, solo en la sección Twitch): borde en vivo 1 y caché de 1 s — menos delay, más riesgo de cortes.
 - **Compresor de audio** (general): nivelado tipo DynamicsCompressorNode de 7TV aplicado por mpv. **Aceleración por hardware** (general): apagada, mpv decodifica con la CPU.
 - Los botones **Twitch / YouTube** de la izquierda cambian de sección; cada una muestra solo sus opciones (las generales —calidad, velocidad, compresor, aceleración— quedan en ambas).
 - También puedes crear un acceso directo con argumento para abrir un canal concreto:

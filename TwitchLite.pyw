@@ -36,6 +36,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -54,10 +55,39 @@ from pathlib import Path
 CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 PLAYBACK_TOKEN_HASH = "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-APP_VERSION = "0.5.7"
+APP_VERSION = "0.5.9"
 # Compresor de audio de mpv/ffmpeg con los valores por defecto del DynamicsCompressorNode
 # que usa 7TV (umbral -24 dB, ratio 12, ataque 3 ms, release 250 ms) + ganancia de compensación.
 AUDIO_COMPRESSOR_AF = "acompressor=threshold=-24dB:ratio=12:attack=3:release=250:makeup=4dB"
+# Script Lua de mpv (se escribe a un .lua temporal): si la reproduccion va a mas de 1x
+# para alcanzar el directo y mpv se pausa por falta de cache estando al borde en vivo,
+# baja la velocidad a 1x sola. Verificado en Twitch (streamlink) y YouTube (yt-dlp).
+CATCHUP_LUA = r'''
+local mp = require("mp")
+local started = mp.get_time()
+local armed = false
+local function tick()
+    local sp = mp.get_property_number("speed", 1)
+    if not sp or sp <= 1.001 then
+        return
+    end
+    local pos = mp.get_property_number("time-pos", 0) or 0
+    if not armed then
+        if (mp.get_time() - started) >= 3.0 and pos > 0 then
+            armed = true
+        end
+        return
+    end
+    local dur = mp.get_property_number("duration", 0) or 0
+    local delay = (dur and dur > 0) and (dur - pos) or nil
+    local liveish = (delay ~= nil and delay < 30) or dur == 0
+    if liveish and mp.get_property_bool("paused-for-cache", false) then
+        mp.set_property_number("speed", 1)
+        mp.msg.info("twitchlite: borde en vivo alcanzado, velocidad de vuelta a 1x")
+    end
+end
+mp.add_periodic_timer(0.4, tick)
+'''
 TWITCH_SCOPES = "user:read:follows chat:read chat:edit moderator:manage:banned_users"
 TWITCH_REDIRECT_URI = "http://localhost:17533"
 TWITCH_IRC_HOST = "irc.chat.twitch.tv"
@@ -113,6 +143,34 @@ def normalize_channel(text):
     return t
 
 
+_TWITCH_VOD_RE = re.compile(
+    r"(?:twitch\.tv/)?(?:([A-Za-z0-9_]{2,25})/videos/(\d+)|videos/(\d+))", re.I)
+
+
+def parse_twitch_target(text):
+    """Interpreta lo escrito en la caja de la seccion Twitch.
+
+    Devuelve (kind, value, start_seconds, channel_hint):
+      ("vod", vod_id, segundos|None, canal|None)  para links .../videos/<id>
+      ("live", login, None, login)                 para un canal en directo
+      (None, None, None, None)                     si no se entiende
+    La marca de tiempo (?t=1h30m) se lee con el mismo parser que YouTube
+    (parse_yt_timestamp esta definido mas abajo; se resuelve en tiempo de llamada).
+    """
+    if not text:
+        return None, None, None, None
+    t = text.strip()
+    m = _TWITCH_VOD_RE.search(t)
+    if m:
+        vod_id = m.group(2) or m.group(3)
+        hint = m.group(1).lower() if m.group(1) else None
+        return "vod", vod_id, parse_yt_timestamp(t), hint
+    channel = normalize_channel(t)
+    if channel:
+        return "live", channel, None, channel
+    return None, None, None, None
+
+
 def find_player():
     """Devuelve ('mpv'|'vlc', ruta) o (None, None)."""
     mpv = shutil.which("mpv")
@@ -155,12 +213,15 @@ def streamlink_prefix():
 # --------------------------------------------------------------------------
 # Modo directo: token GQL + playlist maestra HLS (solo stdlib)
 # --------------------------------------------------------------------------
-def _gql_playback_token(channel):
+def _gql_playback_token(channel=None, vod_id=None):
     body = json.dumps([{
         "operationName": "PlaybackAccessToken",
         "extensions": {"persistedQuery": {"version": 1, "sha256Hash": PLAYBACK_TOKEN_HASH}},
         "variables": {
-            "isLive": True, "login": channel, "isVod": False, "vodID": "",
+            "isLive": vod_id is None,
+            "login": channel or "",
+            "isVod": vod_id is not None,
+            "vodID": vod_id or "",
             "playerType": "embed", "platform": "site",
         },
     }]).encode("utf-8")
@@ -185,16 +246,19 @@ def _gql_playback_token(channel):
     except urllib.error.URLError as e:
         raise TwitchLiteError(f"Sin conexion con Twitch: {e.reason}") from e
     try:
-        tok = data[0]["data"]["streamPlaybackAccessToken"]
+        _data = data[0]["data"]
+        tok = _data.get("streamPlaybackAccessToken") or _data.get("videoPlaybackAccessToken")
     except Exception:
-        raise TwitchLiteError("Respuesta inesperada de Twitch. Prueba el modo Streamlink (instalar.bat).")
+        tok = None
     if not tok:
+        if vod_id:
+            raise TwitchLiteError(f"El VOD {vod_id} no existe o no esta disponible.")
         raise ChannelOffline(f"«{channel}» no esta en directo ahora (o no existe).")
     return tok["signature"], tok["value"]
 
 
-def _fetch_master_variants(channel):
-    sig, token = _gql_playback_token(channel)
+def _fetch_master_variants(channel=None, vod_id=None):
+    sig, token = _gql_playback_token(channel=channel, vod_id=vod_id)
     params = {
         "platform": "web",
         "p": str(random.randint(0, 999999)),
@@ -203,14 +267,22 @@ def _fetch_master_variants(channel):
         "playlist_include_framerate": "true",
         "multigroup_video": "true",
         "supported_codecs": "h264",
-        "sig": sig,
-        "token": token,
-        "fast_bread": "True",
     }
-    master_url = (
-        f"https://usher.ttvnw.net/api/v2/channel/hls/{channel}.m3u8?"
-        + urllib.parse.urlencode(params)
-    )
+    if vod_id:
+        params["nauthsig"] = sig
+        params["nauth"] = token
+        master_url = (
+            f"https://usher.ttvnw.net/vod/v2/{vod_id}.m3u8?"
+            + urllib.parse.urlencode(params)
+        )
+    else:
+        params["sig"] = sig
+        params["token"] = token
+        params["fast_bread"] = "True"
+        master_url = (
+            f"https://usher.ttvnw.net/api/v2/channel/hls/{channel}.m3u8?"
+            + urllib.parse.urlencode(params)
+        )
     req = urllib.request.Request(
         master_url,
         headers={
@@ -224,6 +296,9 @@ def _fetch_master_variants(channel):
             text = r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         if e.code == 404:
+            if vod_id:
+                raise TwitchLiteError(
+                    f"El VOD {vod_id} no esta disponible (puede ser privado o solo para suscriptores).") from e
             raise ChannelOffline(f"«{channel}» no esta en directo ahora (o no existe).")
         raise TwitchLiteError(f"Twitch respondio HTTP {e.code} al pedir la playlist.") from e
     except urllib.error.URLError as e:
@@ -427,7 +502,7 @@ def build_gui(autoplay=None):
                                font=("Segoe UI", 11), width=48)
     channel_box.pack(fill="x", pady=(4, 0))
     channel_box.focus_set()
-    hint_label = tk.Label(main_frame, text="Vale el nombre (calco3000), @calco3000 o la URL completa (twitch.tv/calco3000).",
+    hint_label = tk.Label(main_frame, text="Vale el nombre (calco3000), @calco3000, la URL del canal o un link de VOD (twitch.tv/videos/...).",
                           fg="#62756a", bg="#f0e6df", font=("Segoe UI", 8))
     hint_label.pack(anchor="w", padx=16)
 
@@ -461,7 +536,25 @@ def build_gui(autoplay=None):
 
     def speed_suffix():
         v = speed_value()
-        return f" · velocidad {v:g}x" if v != 1.0 else ""
+        return f" · velocidad {v:g}x (baja sola a 1x al llegar al vivo)" if v != 1.0 else ""
+
+    catchup_path = Path(tempfile.gettempdir()) / f"twitchlite_catchup_{os.getpid()}.lua"
+    try:
+        catchup_path.write_text(CATCHUP_LUA, encoding="utf-8")
+    except Exception:
+        catchup_path = None
+
+    def catchup_args():
+        if catchup_path is None or speed_value() <= 1.0:
+            return []
+        return [f"--script={catchup_path}"]
+
+    def catchup_streamlink_arg():
+        # Streamlink parsea --player-args con shlex: comillas protegen espacios y las
+        # barras invertidas se las come el parser, por eso van barras normales.
+        if catchup_path is None or speed_value() <= 1.0:
+            return ""
+        return f' --script="{str(catchup_path).replace(chr(92), "/")}"'
 
     # Opciones generales (valen para Twitch y YouTube): siempre visibles.
     frm2b = tk.Frame(main_frame, bg="#f0e6df")
@@ -480,6 +573,25 @@ def build_gui(autoplay=None):
                                      activeforeground="#2f3e38", selectcolor="#ffffff",
                                      font=("Segoe UI", 9, "bold"))
     btn_hwdec_check.pack(side="left", padx=(12, 0))
+    # Barra de progreso en VOD: solo Twitch (se oculta en YouTube via set_mode).
+    # Activada, los VOD van en modo directo con el OSC de mpv (se puede adelantar
+    # deslizando), a costa de posibles anuncios del servidor.
+    vodseek_var = tk.BooleanVar(value=bool(cfg.get("twitch_vod_seekbar", False)))
+    btn_vodseek_check = tk.Checkbutton(frm2b, text="Barra de progreso en VOD",
+                                       variable=vodseek_var,
+                                       fg="#2f3e38", bg="#f0e6df", activebackground="#f0e6df",
+                                       activeforeground="#2f3e38", selectcolor="#ffffff",
+                                       font=("Segoe UI", 9, "bold"))
+    btn_vodseek_check.pack(side="left", padx=(12, 0))
+
+    def toggle_vodseek():
+        cfg["twitch_vod_seekbar"] = bool(vodseek_var.get())
+        save_config(cfg)
+        if vodseek_var.get():
+            log("Barra de progreso en VOD activada: se reproduciran en modo directo con barra "
+                "deslizable (Twitch puede insertar anuncios en modo directo).")
+        else:
+            log("Barra de progreso en VOD desactivada: los VOD vuelven al modo sin anuncios (sin adelantar).")
 
     # --- Botones ---
     btn_row = tk.Frame(main_frame, bg="#f0e6df")
@@ -498,12 +610,17 @@ def build_gui(autoplay=None):
                             relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=7,
                             cursor="hand2", state="disabled")
     refresh_btn.pack(side="left", padx=(8, 0))
+    def open_entry_in_browser():
+        _k, _v, _s, _h = parse_twitch_target(channel_var.get())
+        if _k == "vod":
+            webbrowser.open(f"https://www.twitch.tv/videos/{_v}")
+        elif _k == "live":
+            webbrowser.open(f"https://twitch.tv/{_v}")
+
     btn_open_twitch = tk.Button(btn_row, text="Abrir en Twitch ↗", fg="#74857d", bg="#faf3ee",
                                 activebackground="#d8c2b4", activeforeground="white", relief="flat",
                                 font=("Segoe UI", 9), padx=10, pady=7, cursor="hand2",
-                                command=lambda: webbrowser.open(
-                                    f"https://twitch.tv/{state['channel'] or channel_var.get().strip()}")
-                                if normalize_channel(channel_var.get()) else None)
+                                command=open_entry_in_browser)
     btn_open_twitch.pack(side="right")
     update_btn = tk.Button(btn_row, text="⟳ Actualizar", fg="#74857d", bg="#faf3ee",
                            activebackground="#d8c2b4", activeforeground="white", relief="flat",
@@ -687,6 +804,7 @@ def build_gui(autoplay=None):
             extra += f" --af={AUDIO_COMPRESSOR_AF}"
         if speed_value() != 1.0:
             extra += f" --speed={speed_value():g}"
+        extra += catchup_streamlink_arg()
         cmd = sl_prefix + [
             "--player", player_path,
             "--player-args", extra,
@@ -702,24 +820,56 @@ def build_gui(autoplay=None):
         log("Streamlink + " + player_kind + ": filtrando anuncios y reproduciendo...")
         start_process(cmd, channel)
 
-    def play_direct(channel, quality_label, target_height):
-        variants = _fetch_master_variants(channel)  # puede lanzar excepciones
+    def play_streamlink_vod(vod_id, quality_label, sl_chain, start_seconds):
+        if HEADLESS:
+            extra = "--vo=null --ao=null --really-quiet --no-config"
+        else:
+            # --osc=no: la barra de mpv no puede buscar en la tuberia de Streamlink;
+            # ocultarla evita una barra que no responde (con la casilla de progreso
+            # activada el VOD va en modo directo y ahi si se muestra --osc=yes).
+            extra = f"--no-config --hwdec={hwdec_value()} --cache-secs=2 --osc=no"
+        if comp_var.get():
+            extra += f" --af={AUDIO_COMPRESSOR_AF}"
+        if speed_value() != 1.0:
+            extra += f" --speed={speed_value():g}"
+        extra += catchup_streamlink_arg()
+        cmd = sl_prefix + [
+            "--player", player_path,
+            "--player-args", extra,
+        ]
+        if start_seconds:
+            cmd.append(f"--hls-start-offset={int(start_seconds)}")
+        cmd += [
+            f"https://www.twitch.tv/videos/{vod_id}",
+            sl_chain,
+        ]
+        log("Streamlink + " + player_kind + ": reproduciendo VOD...")
+        start_process(cmd, f"VOD {vod_id}")
+
+    def play_direct(channel, quality_label, target_height, vod_id=None, start_seconds=None, osc=False):
+        variants = _fetch_master_variants(channel=channel, vod_id=vod_id)  # puede lanzar excepciones
         chosen = _choose_variant(variants, target_height)
-        log(f"Modo directo: {chosen['name']} "
+        log(f"Modo directo{' VOD' if vod_id else ''}: {chosen['name']} "
             f"({chosen['width']}x{chosen['height']}, {chosen['fps']:.0f} fps)")
         log("Aviso: en modo directo Twitch puede insertar anuncios en algunos canales.")
         if player_kind != "mpv":
             raise TwitchLiteError("El modo directo necesita mpv. Ejecuta instalar.bat.")
+        _cache = 2 if vod_id else (1 if latency_var.get() else 2)
         cmd = [player_path, "--no-config", f"--hwdec={hwdec_value()}", "--cache=yes",
-               f"--cache-secs={1 if latency_var.get() else 2}",
-               f"--title=TwitchLite - {channel}",
+               f"--cache-secs={_cache}",
+               f"--title=TwitchLite - {('VOD ' + vod_id) if vod_id else channel}",
                "--http-header-fields=Referer: https://player.twitch.tv,Origin: https://player.twitch.tv"]
         cmd += audio_af_args()
         cmd += speed_args()
+        cmd += catchup_args()
+        if osc:
+            cmd.append("--osc=yes")
+        if vod_id and start_seconds:
+            cmd.append(f"--start={int(start_seconds)}")
         if HEADLESS:
             cmd += ["--vo=null", "--ao=null"]
         cmd.append(chosen["url"])
-        start_process(cmd, channel)
+        start_process(cmd, f"VOD {vod_id}" if vod_id else channel)
 
     def play_worker(channel, quality_label, sl_chain, target_height):
         try:
@@ -738,6 +888,31 @@ def build_gui(autoplay=None):
                 raise TwitchLiteError(
                     "No se encontro ni mpv ni VLC. Ejecuta instalar.bat.")
         except Exception as e:  # errores de red / offline / etc.
+            events.put(("error", str(e)))
+
+    def play_twitch_vod_worker(vod_id, start_seconds, quality_label, sl_chain, target_height):
+        try:
+            if vodseek_var.get() and player_kind == "mpv":
+                # Barra deslizable: solo funciona contra la URL HLS directa (por la
+                # tuberia de Streamlink mpv no puede buscar mas alla de lo ya bajado).
+                events.put(("status", f"Reproduciendo VOD {vod_id} con barra de progreso..."))
+                play_direct(None, quality_label, target_height,
+                            vod_id=vod_id, start_seconds=start_seconds, osc=True)
+            elif sl_prefix and player_kind:
+                events.put(("status", f"Reproduciendo VOD {vod_id}..."))
+                play_streamlink_vod(vod_id, quality_label, sl_chain, start_seconds)
+            elif player_kind == "mpv":
+                events.put(("status", f"Reproduciendo VOD {vod_id} (modo directo)..."))
+                play_direct(None, quality_label, target_height,
+                            vod_id=vod_id, start_seconds=start_seconds)
+            elif player_kind:
+                raise TwitchLiteError(
+                    "Los VOD necesitan Streamlink o mpv. Ejecuta instalar.bat "
+                    "(instala ambos) y vuelve a intentarlo.")
+            else:
+                raise TwitchLiteError(
+                    "No se encontro ni mpv ni VLC. Ejecuta instalar.bat.")
+        except Exception as e:  # errores de red / VOD inexistente / etc.
             events.put(("error", str(e)))
 
     def on_update():
@@ -1422,12 +1597,16 @@ def build_gui(autoplay=None):
         hint_label.configure(
             text="Escribe una busqueda y Enter, o pega un link de YouTube. Doble clic en un resultado para verlo."
             if is_yt else
-            "Vale el nombre (calco3000), @calco3000 o la URL completa (twitch.tv/calco3000).")
+            "Vale el nombre (calco3000), @calco3000, la URL del canal o un link de VOD (twitch.tv/videos/...).")
         mode_label.configure(
             text="Modo YouTube: yt-dlp + mpv · Conectar para suscripciones y sugerencias reales"
             if is_yt else mode_text)
         # El historial de canales es de Twitch: en YouTube la caja es de busqueda/links.
         channel_box.configure(values=[] if is_yt else cfg.get("history", []))
+        if is_yt:
+            btn_vodseek_check.pack_forget()
+        else:
+            btn_vodseek_check.pack(side="left", padx=(12, 0))
         if is_yt:
             twitch_acct_row.pack_forget()
             btn_open_twitch.pack_forget()
@@ -1664,6 +1843,7 @@ for it in items:
                 cmd = [player_path, "--no-config", f"--hwdec={hwdec_value()}", f"--ytdl-format={fmt}"]
                 cmd += audio_af_args()
                 cmd += speed_args()
+                cmd += catchup_args()
                 if start_seconds:
                     cmd.append(f"--start={int(start_seconds)}")
                 if HEADLESS:
@@ -1695,6 +1875,7 @@ for it in items:
             cmd = [player_path, "--no-config", f"--hwdec={hwdec_value()}", f"--ytdl-format={fmt}"]
             cmd += audio_af_args()
             cmd += speed_args()
+            cmd += catchup_args()
             if start_seconds:
                 cmd.append(f"--start={int(start_seconds)}")
             if HEADLESS:
@@ -1716,12 +1897,34 @@ for it in items:
         if mode_var.get() == "youtube":
             play_youtube_from_entry()
             return
-        channel = normalize_channel(channel_var.get())
+        kind, value, start_seconds, hint_channel = parse_twitch_target(channel_var.get())
+        if kind == "vod":
+            if state["playing"]:
+                return
+            quality_label = quality_var.get()
+            sl_chain = next(q[1] for q in QUALITIES if q[0] == quality_label)
+            target = next(q[2] for q in QUALITIES if q[0] == quality_label)
+            state["channel"] = hint_channel
+            state["yt_queue"] = []
+            state["current"] = {"kind": "twitch_vod", "id": value,
+                                "start": start_seconds, "quality": quality_label}
+            if hint_channel:
+                remember(hint_channel, quality_label)
+            set_status(f"Conectando con el VOD {value}...")
+            log(f"--- VOD {value} · {quality_label}{speed_suffix()} ---")
+            if start_seconds:
+                log(f"Marca de tiempo del enlace: empieza en {_fmt_ts(start_seconds)}.")
+            threading.Thread(
+                target=play_twitch_vod_worker,
+                args=(value, start_seconds, quality_label, sl_chain, target),
+                daemon=True).start()
+            return
+        channel = value if kind == "live" else None
         if not channel:
             messagebox.showwarning(
                 "TwitchLite",
-                "Escribe un nombre de canal valido.\n"
-                "Ejemplo: calco3000  (o pega la URL twitch.tv/calco3000)")
+                "Escribe un nombre de canal valido o pega un link.\n"
+                "Ejemplo: calco3000, twitch.tv/calco3000 o twitch.tv/videos/1234567890?t=1h30m")
             channel_box.focus_set()
             return
         if state["playing"]:
@@ -1764,6 +1967,16 @@ for it in items:
             log(f"--- {channel} · {quality_label}{speed_suffix()} (actualizando) ---")
             threading.Thread(
                 target=play_worker, args=(channel, quality_label, sl_chain, target),
+                daemon=True).start()
+        elif kind == "twitch_vod":
+            quality_label = cur.get("quality") or quality_var.get()
+            sl_chain = next(q[1] for q in QUALITIES if q[0] == quality_label)
+            target = next(q[2] for q in QUALITIES if q[0] == quality_label)
+            set_status(f"Actualizando VOD {cur.get('id')}...")
+            log(f"--- VOD {cur.get('id')} · {quality_label}{speed_suffix()} (actualizando) ---")
+            threading.Thread(
+                target=play_twitch_vod_worker,
+                args=(cur.get("id"), cur.get("start"), quality_label, sl_chain, target),
                 daemon=True).start()
         elif kind == "yt":
             log("Actualizando YouTube: se resuelve de nuevo (en directos va al borde en vivo; "
@@ -2049,6 +2262,7 @@ for it in items:
     btn_follows.configure(command=load_followed)
     btn_chat_check.configure(command=toggle_chat)
     btn_comp_check.configure(command=toggle_compressor)
+    btn_vodseek_check.configure(command=toggle_vodseek)
     btn_hwdec_check.configure(command=toggle_hwdec)
     btn_yt_connect.configure(command=on_yt_connect)
     btn_yt_subs.configure(command=load_yt_subscriptions)
