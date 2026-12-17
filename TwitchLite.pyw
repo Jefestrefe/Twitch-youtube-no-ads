@@ -54,7 +54,10 @@ from pathlib import Path
 CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 PLAYBACK_TOKEN_HASH = "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-APP_VERSION = "1.4.7"
+APP_VERSION = "0.5.7"
+# Compresor de audio de mpv/ffmpeg con los valores por defecto del DynamicsCompressorNode
+# que usa 7TV (umbral -24 dB, ratio 12, ataque 3 ms, release 250 ms) + ganancia de compensación.
+AUDIO_COMPRESSOR_AF = "acompressor=threshold=-24dB:ratio=12:attack=3:release=250:makeup=4dB"
 TWITCH_SCOPES = "user:read:follows chat:read chat:edit moderator:manage:banned_users"
 TWITCH_REDIRECT_URI = "http://localhost:17533"
 TWITCH_IRC_HOST = "irc.chat.twitch.tv"
@@ -337,26 +340,40 @@ def build_gui(autoplay=None):
     root = tk.Tk()
     root.title("TwitchLite - Twitch ligero, sin navegador")
     _saved_geo = cfg.get("window_geometry") or ""
+    _saved_w = 0
     try:
-        root.geometry(_saved_geo if "x" in _saved_geo else "680x640")
+        _saved_w = int(_saved_geo.split("x")[0])
     except Exception:
-        root.geometry("680x640")
-    root.minsize(600, 560)
-    root.configure(bg="#0e0e10")
+        _saved_w = 0
+    try:
+        root.geometry(_saved_geo if _saved_w >= 760 else "900x640")
+    except Exception:
+        root.geometry("900x640")
+    root.minsize(760, 560)
+    root.configure(bg="#f0e6df")
+
+    body = tk.Frame(root, bg="#f0e6df")
+    body.pack(fill="both", expand=True)
+    sidebar = tk.Frame(body, bg="#7fa696", width=210)
+    sidebar.pack(side="left", fill="y")
+    sidebar.pack_propagate(False)
+    main_frame = tk.Frame(body, bg="#f0e6df")
+    main_frame.pack(side="left", fill="both", expand=True)
 
     style = ttk.Style(root)
     try:
         style.theme_use("clam")
-        style.configure("Treeview", background="#1f1f23", fieldbackground="#1f1f23",
-                        foreground="#d7d7de", rowheight=72, borderwidth=0)
-        style.configure("Treeview.Heading", background="#26262c", foreground="#efeff1")
-        style.map("Treeview", background=[("selected", "#9146ff")],
+        style.configure("Treeview", background="#ffffff", fieldbackground="#ffffff",
+                        foreground="#43554d", rowheight=72, borderwidth=0)
+        style.configure("Treeview.Heading", background="#d8c2b4", foreground="#2f3e38")
+        style.map("Treeview", background=[("selected", "#df9c87")],
                   foreground=[("selected", "white")])
     except Exception:
         pass
 
     events = queue.Queue()
     state = {"proc": None, "playing": False, "stopping": False, "channel": None,
+             "current": None, "refreshing": False,
              "yt_results": [], "yt_gen": 0, "thumb_cache": {}, "yt_iids": {},
              "yt_queue": [], "yt_login_running": False, "updating": False,
              "twitch_login_running": False, "follows": [],
@@ -366,29 +383,43 @@ def build_gui(autoplay=None):
              "emote_map": {}, "emote_imgs": {}, "emote_order": [],
              "emote_inflight": set(), "emote_failed": set()}
 
-    # --- Cabecera ---
-    tk.Label(root, text="TwitchLite", fg="#a970ff", bg="#0e0e10",
-             font=("Segoe UI", 20, "bold")).pack(anchor="w", padx=16, pady=(12, 0))
-    tk.Label(root, text="Escribe un canal y a reproducir. Sin navegador y con el minimo consumo.",
-             fg="#adadb8", bg="#0e0e10", font=("Segoe UI", 9)).pack(anchor="w", padx=16)
-
-    # --- Modo Twitch / YouTube ---
+    # --- Barra lateral: logo, modos y cuenta ---
+    tk.Label(sidebar, text="TwitchLite", fg="#ffffff", bg="#7fa696",
+             font=("Segoe UI", 18, "bold")).pack(anchor="w", padx=18, pady=(18, 0))
+    tk.Label(sidebar, text="sin navegador · sin anuncios", fg="#ffffff", bg="#7fa696",
+             font=("Segoe UI", 8)).pack(anchor="w", padx=18, pady=(2, 0))
     mode_var = tk.StringVar(value="twitch")
-    mode_row = tk.Frame(root, bg="#0e0e10")
-    mode_row.pack(fill="x", padx=16, pady=(10, 0))
-    btn_mode_twitch = tk.Button(mode_row, text="Twitch", fg="white", bg="#9146ff",
-                                activebackground="#772ce8", activeforeground="white",
-                                relief="flat", font=("Segoe UI", 10, "bold"), padx=14, pady=4, cursor="hand2")
-    btn_mode_twitch.pack(side="left")
-    btn_mode_yt = tk.Button(mode_row, text="YouTube", fg="#efeff1", bg="#2f2f35",
-                            activebackground="#3d3d46", activeforeground="white",
-                            relief="flat", font=("Segoe UI", 10, "bold"), padx=14, pady=4, cursor="hand2")
-    btn_mode_yt.pack(side="left", padx=(8, 0))
+    btn_mode_twitch = tk.Button(sidebar, text="Twitch", fg="white", bg="#df9c87",
+                                activebackground="#c9856f", activeforeground="white",
+                                relief="flat", font=("Segoe UI", 11, "bold"), padx=14, pady=7,
+                                cursor="hand2", anchor="w")
+    btn_mode_twitch.pack(fill="x", padx=16, pady=(20, 8))
+    btn_mode_yt = tk.Button(sidebar, text="YouTube", fg="#ffffff", bg="#6d9587",
+                            activebackground="#628577", activeforeground="white",
+                            relief="flat", font=("Segoe UI", 11, "bold"), padx=14, pady=7,
+                            cursor="hand2", anchor="w")
+    btn_mode_yt.pack(fill="x", padx=16, pady=(0, 8))
+    tk.Frame(sidebar, bg="#7fa696").pack(fill="both", expand=True)
+    acct_card = tk.Frame(sidebar, bg="#faf3ee", highlightthickness=1, highlightbackground="#d8c2b4")
+    acct_card.pack(fill="x", padx=12, pady=(0, 14))
+    sidebar_user_label = tk.Label(acct_card, text="Sin conectar Twitch", fg="#2f3e38", bg="#faf3ee",
+                                  font=("Segoe UI", 10, "bold"), wraplength=160, justify="left")
+    sidebar_user_label.pack(anchor="w", padx=12, pady=(10, 0))
+    sidebar_user_state = tk.Label(acct_card, text="opcional: seguidos y chat", fg="#62756a", bg="#faf3ee",
+                                  font=("Segoe UI", 8))
+    sidebar_user_state.pack(anchor="w", padx=12, pady=(2, 10))
+
+    # --- Encabezado del contenido ---
+    heading_label = tk.Label(main_frame, text="Ver Twitch", fg="#2f3e38", bg="#f0e6df",
+                             font=("Segoe UI", 20, "bold"))
+    heading_label.pack(anchor="w", padx=16, pady=(14, 0))
+    tk.Label(main_frame, text="Escribe un canal y a reproducir. Sin navegador y con el minimo consumo.",
+             fg="#74857d", bg="#f0e6df", font=("Segoe UI", 9)).pack(anchor="w", padx=16)
 
     # --- Fila canal ---
-    frm = tk.Frame(root, bg="#0e0e10")
+    frm = tk.Frame(main_frame, bg="#f0e6df")
     frm.pack(fill="x", padx=16, pady=(12, 0))
-    channel_label = tk.Label(frm, text="Canal de Twitch:", fg="#efeff1", bg="#0e0e10",
+    channel_label = tk.Label(frm, text="Canal de Twitch:", fg="#2f3e38", bg="#f0e6df",
                              font=("Segoe UI", 10, "bold"))
     channel_label.pack(anchor="w")
     channel_var = tk.StringVar(value=cfg.get("last_channel", ""))
@@ -396,72 +427,119 @@ def build_gui(autoplay=None):
                                font=("Segoe UI", 11), width=48)
     channel_box.pack(fill="x", pady=(4, 0))
     channel_box.focus_set()
-    hint_label = tk.Label(root, text="Vale el nombre (calco3000), @calco3000 o la URL completa (twitch.tv/calco3000).",
-                          fg="#7c7c85", bg="#0e0e10", font=("Segoe UI", 8))
+    hint_label = tk.Label(main_frame, text="Vale el nombre (calco3000), @calco3000 o la URL completa (twitch.tv/calco3000).",
+                          fg="#62756a", bg="#f0e6df", font=("Segoe UI", 8))
     hint_label.pack(anchor="w", padx=16)
 
-    # --- Fila calidad ---
-    frm2 = tk.Frame(root, bg="#0e0e10")
+    # --- Fila calidad + velocidad ---
+    frm2 = tk.Frame(main_frame, bg="#f0e6df")
     frm2.pack(fill="x", padx=16, pady=(8, 0))
-    tk.Label(frm2, text="Calidad:", fg="#efeff1", bg="#0e0e10",
-             font=("Segoe UI", 10, "bold")).pack(anchor="w")
+    tk.Label(frm2, text="Calidad:", fg="#2f3e38", bg="#f0e6df",
+             font=("Segoe UI", 10, "bold")).pack(side="left")
     quality_var = tk.StringVar(value=last_quality)
     ttk.Combobox(frm2, textvariable=quality_var, state="readonly",
-                 values=[q[0] for q in QUALITIES], font=("Segoe UI", 11), width=30).pack(anchor="w", pady=(4, 0))
+                 values=[q[0] for q in QUALITIES], font=("Segoe UI", 11), width=30).pack(side="left", padx=(6, 0))
+    tk.Label(frm2, text="Velocidad:", fg="#2f3e38", bg="#f0e6df",
+             font=("Segoe UI", 10, "bold")).pack(side="left", padx=(16, 0))
+    _speed_saved = cfg.get("playback_speed", "1x")
+    speed_var = tk.StringVar(value=_speed_saved if _speed_saved in ("1x", "1.25x", "1.5x", "2x") else "1x")
+    ttk.Combobox(frm2, textvariable=speed_var, state="readonly",
+                 values=["1x", "1.25x", "1.5x", "2x"], font=("Segoe UI", 11), width=7).pack(side="left", padx=(6, 0))
+
+    def _on_speed_change(*_a):
+        cfg["playback_speed"] = speed_var.get()
+        save_config(cfg)
+
+    speed_var.trace_add("write", _on_speed_change)
+
+    def speed_value():
+        return {"1x": 1.0, "1.25x": 1.25, "1.5x": 1.5, "2x": 2.0}.get(speed_var.get(), 1.0)
+
+    def speed_args():
+        v = speed_value()
+        return [f"--speed={v:g}"] if v != 1.0 else []
+
+    def speed_suffix():
+        v = speed_value()
+        return f" · velocidad {v:g}x" if v != 1.0 else ""
+
+    # Opciones generales (valen para Twitch y YouTube): siempre visibles.
+    frm2b = tk.Frame(main_frame, bg="#f0e6df")
+    frm2b.pack(fill="x", padx=16, pady=(2, 0))
+    comp_var = tk.BooleanVar(value=bool(cfg.get("audio_compressor", False)))
+    btn_comp_check = tk.Checkbutton(frm2b, text="Compresor de audio",
+                                    variable=comp_var,
+                                    fg="#2f3e38", bg="#f0e6df", activebackground="#f0e6df",
+                                    activeforeground="#2f3e38", selectcolor="#ffffff",
+                                    font=("Segoe UI", 9, "bold"))
+    btn_comp_check.pack(side="left")
+    hwdec_var = tk.BooleanVar(value=bool(cfg.get("hardware_decode", True)))
+    btn_hwdec_check = tk.Checkbutton(frm2b, text="Aceleración por hardware",
+                                     variable=hwdec_var,
+                                     fg="#2f3e38", bg="#f0e6df", activebackground="#f0e6df",
+                                     activeforeground="#2f3e38", selectcolor="#ffffff",
+                                     font=("Segoe UI", 9, "bold"))
+    btn_hwdec_check.pack(side="left", padx=(12, 0))
 
     # --- Botones ---
-    btn_row = tk.Frame(root, bg="#0e0e10")
+    btn_row = tk.Frame(main_frame, bg="#f0e6df")
     btn_row.pack(fill="x", padx=16, pady=(14, 0))
-    play_btn = tk.Button(btn_row, text="▶  Reproducir", fg="white", bg="#9146ff",
-                         activebackground="#772ce8", activeforeground="white",
-                         relief="flat", font=("Segoe UI", 11, "bold"), padx=18, pady=6, cursor="hand2")
+    play_btn = tk.Button(btn_row, text="▶  Reproducir", fg="white", bg="#df9c87",
+                         activebackground="#c9856f", activeforeground="white",
+                         relief="flat", font=("Segoe UI", 11, "bold"), padx=14, pady=6, cursor="hand2")
     play_btn.pack(side="left")
-    stop_btn = tk.Button(btn_row, text="■  Detener", fg="#efeff1", bg="#2f2f35",
-                         activebackground="#3d3d46", activeforeground="white",
-                         relief="flat", font=("Segoe UI", 11, "bold"), padx=18, pady=6,
+    stop_btn = tk.Button(btn_row, text="■  Detener", fg="#2f3e38", bg="#ffffff",
+                         activebackground="#bfa08f", activeforeground="white",
+                         relief="flat", font=("Segoe UI", 11, "bold"), padx=12, pady=6,
                          cursor="hand2", state="disabled")
     stop_btn.pack(side="left", padx=(8, 0))
-    tk.Button(btn_row, text="Abrir en Twitch ↗", fg="#adadb8", bg="#18181b",
-              activebackground="#26262c", activeforeground="white", relief="flat",
-              font=("Segoe UI", 9), padx=10, pady=7, cursor="hand2",
-              command=lambda: webbrowser.open(
-                  f"https://twitch.tv/{state['channel'] or channel_var.get().strip()}")
-              if normalize_channel(channel_var.get()) else None).pack(side="right")
-    update_btn = tk.Button(btn_row, text="⟳ Actualizar", fg="#adadb8", bg="#18181b",
-                           activebackground="#26262c", activeforeground="white", relief="flat",
+    refresh_btn = tk.Button(btn_row, text="↻ Actualizar stream", fg="#2f3e38", bg="#ffffff",
+                            activebackground="#bfa08f", activeforeground="white",
+                            relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=7,
+                            cursor="hand2", state="disabled")
+    refresh_btn.pack(side="left", padx=(8, 0))
+    btn_open_twitch = tk.Button(btn_row, text="Abrir en Twitch ↗", fg="#74857d", bg="#faf3ee",
+                                activebackground="#d8c2b4", activeforeground="white", relief="flat",
+                                font=("Segoe UI", 9), padx=10, pady=7, cursor="hand2",
+                                command=lambda: webbrowser.open(
+                                    f"https://twitch.tv/{state['channel'] or channel_var.get().strip()}")
+                                if normalize_channel(channel_var.get()) else None)
+    btn_open_twitch.pack(side="right")
+    update_btn = tk.Button(btn_row, text="⟳ Actualizar", fg="#74857d", bg="#faf3ee",
+                           activebackground="#d8c2b4", activeforeground="white", relief="flat",
                            font=("Segoe UI", 9), padx=10, pady=7, cursor="hand2")
     update_btn.pack(side="right", padx=(0, 8))
 
     # --- Estado y modo ---
     status_var = tk.StringVar(value="Listo.")
-    tk.Label(root, textvariable=status_var, fg="#a970ff", bg="#0e0e10",
+    tk.Label(main_frame, textvariable=status_var, fg="#ac7865", bg="#f0e6df",
              font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=16, pady=(12, 0))
-    mode_label = tk.Label(root, text=mode_text, fg="#7c7c85", bg="#0e0e10",
+    mode_label = tk.Label(main_frame, text=mode_text, fg="#62756a", bg="#f0e6df",
                           font=("Segoe UI", 8))
     mode_label.pack(anchor="w", padx=16)
 
     # --- Registro ---
-    tk.Label(root, text="Registro:", fg="#adadb8", bg="#0e0e10",
+    tk.Label(main_frame, text="Registro:", fg="#74857d", bg="#f0e6df",
              font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16, pady=(10, 2))
-    log_box = tk.Text(root, height=8, bg="#18181b", fg="#d7d7de", insertbackground="#d7d7de",
+    log_box = tk.Text(main_frame, height=8, bg="#ffffff", fg="#43554d", insertbackground="#43554d",
                       relief="flat", font=("Consolas", 8), state="disabled", wrap="word")
     log_box.pack(fill="both", expand=True, padx=16)
 
     # --- YouTube: fila de cuenta/suscripciones + resultados (se muestran en modo YouTube) ---
-    yt_sub_row = tk.Frame(root, bg="#0e0e10")
-    btn_yt_connect = tk.Button(yt_sub_row, text="Conectar YouTube", fg="white", bg="#9146ff",
-                               activebackground="#772ce8", activeforeground="white",
+    yt_sub_row = tk.Frame(main_frame, bg="#f0e6df")
+    btn_yt_connect = tk.Button(yt_sub_row, text="Conectar YouTube", fg="white", bg="#df9c87",
+                               activebackground="#c9856f", activeforeground="white",
                                relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5, cursor="hand2")
     btn_yt_connect.pack(side="left")
-    btn_yt_subs = tk.Button(yt_sub_row, text="Mis suscripciones", fg="#efeff1", bg="#2f2f35",
-                            activebackground="#3d3d46", activeforeground="white",
+    btn_yt_subs = tk.Button(yt_sub_row, text="Mis suscripciones", fg="#2f3e38", bg="#ffffff",
+                            activebackground="#bfa08f", activeforeground="white",
                             relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5, cursor="hand2")
     btn_yt_subs.pack(side="left", padx=(8, 0))
-    btn_yt_sugg = tk.Button(yt_sub_row, text="Sugerencias", fg="#efeff1", bg="#2f2f35",
-                            activebackground="#3d3d46", activeforeground="white",
+    btn_yt_sugg = tk.Button(yt_sub_row, text="Sugerencias", fg="#2f3e38", bg="#ffffff",
+                            activebackground="#bfa08f", activeforeground="white",
                             relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5, cursor="hand2")
     btn_yt_sugg.pack(side="left", padx=(8, 0))
-    yt_list_frame = tk.Frame(root, bg="#0e0e10")
+    yt_list_frame = tk.Frame(main_frame, bg="#f0e6df")
     yt_list = ttk.Treeview(yt_list_frame, columns=("title",), show="tree headings",
                            height=6, selectmode="browse")
     yt_list.heading("#0", text="Video")
@@ -470,26 +548,67 @@ def build_gui(autoplay=None):
     yt_list.configure(yscrollcommand=yt_scroll.set)
     yt_scroll.pack(side="right", fill="y")
     yt_list.pack(side="left", fill="both", expand=True)
-    twitch_acct_row = tk.Frame(root, bg="#0e0e10")
-    btn_twitch_connect = tk.Button(twitch_acct_row, text="Conectar Twitch", fg="white", bg="#9146ff",
-                                   activebackground="#772ce8", activeforeground="white",
+    twitch_acct_row = tk.Frame(main_frame, bg="#f0e6df")
+    btn_twitch_connect = tk.Button(twitch_acct_row, text="Conectar Twitch", fg="white", bg="#df9c87",
+                                   activebackground="#c9856f", activeforeground="white",
                                    relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5, cursor="hand2")
     btn_twitch_connect.pack(side="left")
-    btn_follows = tk.Button(twitch_acct_row, text="Seguidos en vivo", fg="#efeff1", bg="#2f2f35",
-                            activebackground="#3d3d46", activeforeground="white",
+    btn_follows = tk.Button(twitch_acct_row, text="Seguidos en vivo", fg="#2f3e38", bg="#ffffff",
+                            activebackground="#bfa08f", activeforeground="white",
                             relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5, cursor="hand2")
     btn_follows.pack(side="left", padx=(8, 0))
     chat_var = tk.BooleanVar(value=False)
     btn_chat_check = tk.Checkbutton(twitch_acct_row, text="Chat en vivo", variable=chat_var,
-                                    fg="#efeff1", bg="#0e0e10", activebackground="#0e0e10",
-                                    activeforeground="#efeff1", selectcolor="#2f2f35",
+                                    fg="#2f3e38", bg="#f0e6df", activebackground="#f0e6df",
+                                    activeforeground="#2f3e38", selectcolor="#ffffff",
                                     font=("Segoe UI", 9, "bold"))
     btn_chat_check.pack(side="left", padx=(12, 0))
+    # Latencia minima: solo Twitch (borde en vivo 1 + cache de 1s); vive en esta fila
+    # exclusiva de Twitch para no mostrarse en YouTube.
+    latency_var = tk.BooleanVar(value=bool(cfg.get("twitch_min_latency", False)))
+    btn_lat_check = tk.Checkbutton(twitch_acct_row, text="Latencia mínima", variable=latency_var,
+                                   fg="#2f3e38", bg="#f0e6df", activebackground="#f0e6df",
+                                   activeforeground="#2f3e38", selectcolor="#ffffff",
+                                   font=("Segoe UI", 9, "bold"))
+    btn_lat_check.pack(side="left", padx=(12, 0))
     twitch_acct_row.pack(fill="x", padx=16, pady=(8, 0), before=log_box)
-    help_label = tk.Label(root, text="Ayuda: doble clic en el historial para reproducir · Enter para reproducir · "
-                        "en el video: espacio=pausa, f=pantalla completa, q=salir, m=silencio",
-             fg="#5c5c66", bg="#0e0e10", font=("Segoe UI", 8),
-             wraplength=520, justify="left")
+
+    def toggle_latency():
+        cfg["twitch_min_latency"] = bool(latency_var.get())
+        save_config(cfg)
+        if latency_var.get():
+            log("Latencia minima de Twitch activada: borde en vivo 1 y cache de 1s "
+                "(menos delay, mas riesgo de cortes/congelamientos).")
+        else:
+            log("Latencia minima de Twitch desactivada (borde en vivo 2, cache de 2s).")
+
+    def toggle_compressor():
+        cfg["audio_compressor"] = bool(comp_var.get())
+        save_config(cfg)
+        if comp_var.get():
+            log("Compresor de audio activado (nivelado tipo 7TV): se aplica en la proxima reproduccion.")
+        else:
+            log("Compresor de audio desactivado: se aplica en la proxima reproduccion.")
+
+    def audio_af_args():
+        return [f"--af={AUDIO_COMPRESSOR_AF}"] if comp_var.get() else []
+
+    def hwdec_value():
+        return "auto" if hwdec_var.get() else "no"
+
+    def toggle_hwdec():
+        cfg["hardware_decode"] = bool(hwdec_var.get())
+        save_config(cfg)
+        if hwdec_var.get():
+            log("Aceleracion por hardware activada (decodifica la GPU): se aplica en la proxima reproduccion.")
+        else:
+            log("Aceleracion por hardware desactivada (decodifica la CPU): se aplica en la proxima reproduccion "
+                "o con Actualizar stream.")
+    help_label = tk.Label(main_frame, text="Ayuda: doble clic en el historial para reproducir · Enter para reproducir · "
+                        "en el video: espacio=pausa, f=pantalla completa, q=salir, m=silencio · "
+                        "Actualizar stream reconecta (en directos va al borde en vivo)",
+             fg="#62756a", bg="#f0e6df", font=("Segoe UI", 8),
+             wraplength=620, justify="left")
     help_label.pack(anchor="w", padx=16, pady=(6, 10))
 
     # --- Registro de actividad ---
@@ -529,6 +648,21 @@ def build_gui(autoplay=None):
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
         )
+        # mpv busca yt-dlp en el PATH (hook ytdl): anteponer la carpeta de la app
+        # y la de yt-dlp.exe para que la edicion portable lo encuentre siempre.
+        try:
+            env = dict(os.environ)
+            extra_paths = [str(APP_DIR)]
+            _yd = find_ytdlp()
+            if _yd:
+                _yp = Path(_yd[0])
+                if _yp.parent and str(_yp) != sys.executable:
+                    extra_paths.append(str(_yp.parent))
+            _sep = ";" if os.name == "nt" else ":"
+            env["PATH"] = _sep.join(extra_paths + [env.get("PATH", "")])
+            kwargs["env"] = env
+        except Exception:
+            pass
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(cmd, **kwargs)
@@ -539,17 +673,29 @@ def build_gui(autoplay=None):
         threading.Thread(target=waiter_thread, args=(proc, label), daemon=True).start()
         play_btn.configure(state="disabled")
         stop_btn.configure(state="normal")
+        refresh_btn.configure(state="normal")
         return proc
 
     def play_streamlink(channel, quality_label, sl_chain):
+        min_lat = bool(latency_var.get())
         if HEADLESS:
             extra = "--vo=null --ao=null --really-quiet --no-config"
         else:
-            extra = "--no-config --hwdec=auto --cache-secs=2"
+            cache_secs = 1 if min_lat else 2
+            extra = f"--no-config --hwdec={hwdec_value()} --cache-secs={cache_secs}"
+        if comp_var.get():
+            extra += f" --af={AUDIO_COMPRESSOR_AF}"
+        if speed_value() != 1.0:
+            extra += f" --speed={speed_value():g}"
         cmd = sl_prefix + [
             "--player", player_path,
             "--player-args", extra,
             "--twitch-low-latency",
+        ]
+        if min_lat:
+            # Tras --twitch-low-latency: Streamlink respeta borde 1 (max(1, min(2, valor))).
+            cmd.append("--hls-live-edge=1")
+        cmd += [
             f"https://twitch.tv/{channel}",
             sl_chain,
         ]
@@ -564,9 +710,12 @@ def build_gui(autoplay=None):
         log("Aviso: en modo directo Twitch puede insertar anuncios en algunos canales.")
         if player_kind != "mpv":
             raise TwitchLiteError("El modo directo necesita mpv. Ejecuta instalar.bat.")
-        cmd = [player_path, "--no-config", "--hwdec=auto", "--cache=yes", "--cache-secs=2",
+        cmd = [player_path, "--no-config", f"--hwdec={hwdec_value()}", "--cache=yes",
+               f"--cache-secs={1 if latency_var.get() else 2}",
                f"--title=TwitchLite - {channel}",
                "--http-header-fields=Referer: https://player.twitch.tv,Origin: https://player.twitch.tv"]
+        cmd += audio_af_args()
+        cmd += speed_args()
         if HEADLESS:
             cmd += ["--vo=null", "--ao=null"]
         cmd.append(chosen["url"])
@@ -739,6 +888,26 @@ def build_gui(autoplay=None):
                 return access
         return access
 
+    def update_sidebar_account():
+        """La tarjeta de la sidebar muestra la cuenta de la seccion activa."""
+        if mode_var.get() == "youtube":
+            if cfg.get("youtube_refresh_token"):
+                sidebar_user_label.configure(
+                    text=cfg.get("youtube_channel_title") or "YouTube conectado")
+                sidebar_user_state.configure(text="● conectado", fg="#3f7d5c")
+            else:
+                sidebar_user_label.configure(text="Sin conectar YouTube")
+                sidebar_user_state.configure(
+                    text="opcional: suscripciones y sugerencias", fg="#62756a")
+        else:
+            login = cfg.get("twitch_login") or ""
+            if login:
+                sidebar_user_label.configure(text=login)
+                sidebar_user_state.configure(text="● conectado", fg="#3f7d5c")
+            else:
+                sidebar_user_label.configure(text="Sin conectar Twitch")
+                sidebar_user_state.configure(text="opcional: seguidos y chat", fg="#62756a")
+
     def update_twitch_button():
         login = cfg.get("twitch_login") or ""
         if login:
@@ -747,6 +916,7 @@ def build_gui(autoplay=None):
         else:
             btn_twitch_connect.configure(text="Conectar Twitch")
             btn_follows.configure(state="disabled")
+        update_sidebar_account()
 
     def on_twitch_connect():
         if cfg.get("twitch_login"):
@@ -805,8 +975,8 @@ def build_gui(autoplay=None):
                     def do_GET(self):
                         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                         result.update({k: v[0] for k, v in qs.items()})
-                        body = ("<html><body style='font-family:sans-serif;background:#0e0e10;"
-                                "color:#efeff1;text-align:center;padding-top:15vh'>"
+                        body = ("<html><body style='font-family:sans-serif;background:#f0e6df;"
+                                "color:#2f3e38;text-align:center;padding-top:15vh'>"
                                 "<h1>Listo</h1><p>Volvé a TwitchLite.</p></body></html>").encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -923,7 +1093,7 @@ def build_gui(autoplay=None):
         user = payload.get("user") or "?"
         color = payload.get("color") or ""
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", color or ""):
-            color = "#adadb8"
+            color = "#74857d"
         txt = state.get("chat_text")
         if not txt:
             return
@@ -1051,17 +1221,17 @@ def build_gui(autoplay=None):
         win = tk.Toplevel(root)
         win.title(f"Chat - {channel}")
         win.geometry("440x540")
-        win.configure(bg="#0e0e10")
-        txt = tk.Text(win, bg="#0e0e10", fg="#efeff1", insertbackground="#efeff1",
+        win.configure(bg="#f0e6df")
+        txt = tk.Text(win, bg="#ffffff", fg="#2f3e38", insertbackground="#2f3e38",
                       relief="flat", font=("Consolas", 10), state="disabled", wrap="word")
         txt.pack(fill="both", expand=True, padx=8, pady=(8, 4))
-        txt.tag_configure("sys", foreground="#7c7c85")
-        row = tk.Frame(win, bg="#0e0e10")
+        txt.tag_configure("sys", foreground="#62756a")
+        row = tk.Frame(win, bg="#f0e6df")
         row.pack(fill="x", padx=8, pady=(0, 8))
-        entry = tk.Entry(row, bg="#18181b", fg="#efeff1", insertbackground="#efeff1",
+        entry = tk.Entry(row, bg="#faf3ee", fg="#2f3e38", insertbackground="#2f3e38",
                          relief="flat", font=("Segoe UI", 11))
         entry.pack(side="left", fill="x", expand=True)
-        tk.Button(row, text="Enviar", fg="white", bg="#9146ff", activebackground="#772ce8",
+        tk.Button(row, text="Enviar", fg="white", bg="#df9c87", activebackground="#c9856f",
                   activeforeground="white", relief="flat", font=("Segoe UI", 9, "bold"),
                   padx=12, pady=4, cursor="hand2", command=send_chat_msg).pack(side="left", padx=(8, 0))
         state["chat_on"] = True
@@ -1242,10 +1412,11 @@ def build_gui(autoplay=None):
     def set_mode(m):
         mode_var.set(m)
         is_yt = m == "youtube"
+        heading_label.configure(text="Buscar en YouTube" if is_yt else "Ver Twitch")
         for btn, active in ((btn_mode_twitch, m == "twitch"),
                             (btn_mode_yt, is_yt)):
-            btn.configure(bg="#9146ff" if active else "#2f2f35",
-                          fg="white" if active else "#efeff1")
+            btn.configure(bg="#df9c87" if active else "#ffffff",
+                          fg="white" if active else "#2f3e38")
         channel_label.configure(
             text="Buscar en YouTube o pegar link:" if is_yt else "Canal de Twitch:")
         hint_label.configure(
@@ -1255,17 +1426,25 @@ def build_gui(autoplay=None):
         mode_label.configure(
             text="Modo YouTube: yt-dlp + mpv · Conectar para suscripciones y sugerencias reales"
             if is_yt else mode_text)
+        # El historial de canales es de Twitch: en YouTube la caja es de busqueda/links.
+        channel_box.configure(values=[] if is_yt else cfg.get("history", []))
         if is_yt:
             twitch_acct_row.pack_forget()
+            btn_open_twitch.pack_forget()
             yt_sub_row.pack(fill="x", padx=16, pady=(8, 0), before=log_box)
             yt_list_frame.pack(fill="x", padx=16, pady=(6, 0), before=log_box)
         else:
             yt_sub_row.pack_forget()
             twitch_acct_row.pack(fill="x", padx=16, pady=(8, 0), before=log_box)
+            # Reempaquetar en orden: Abrir en Twitch queda a la derecha de Actualizar (app).
+            update_btn.pack_forget()
+            btn_open_twitch.pack(side="right")
+            update_btn.pack(side="right", padx=(0, 8))
             if state.get("follows"):
                 yt_list_frame.pack(fill="x", padx=16, pady=(6, 0), before=log_box)
             else:
                 yt_list_frame.pack_forget()
+        update_sidebar_account()
 
     def update_yt_button():
         if cfg.get("youtube_refresh_token"):
@@ -1273,6 +1452,7 @@ def build_gui(autoplay=None):
             btn_yt_connect.configure(text=f"YouTube: {title} (clic: desconectar)")
         else:
             btn_yt_connect.configure(text="Conectar YouTube")
+        update_sidebar_account()
 
     def on_yt_connect():
         if cfg.get("youtube_refresh_token"):
@@ -1460,7 +1640,7 @@ for it in items:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def play_youtube_id(video_id, queue=None):
+    def play_youtube_id(video_id, queue=None, start_seconds=None):
         if state["playing"]:
             set_status("Ya hay una reproduccion en curso: usa Detener primero.")
             return
@@ -1468,22 +1648,27 @@ for it in items:
             messagebox.showerror("TwitchLite", "YouTube en PC necesita mpv. Ejecuta instalar.bat.")
             return
         state["yt_queue"] = list(queue or [])
+        state["current"] = {"kind": "yt", "id": video_id,
+                            "queue": list(queue or []), "start": start_seconds}
         quality_label = quality_var.get()
         set_status("Resolviendo video de YouTube...")
-        log(f"--- YouTube {video_id} · {quality_label} ---")
+        log(f"--- YouTube {video_id} · {quality_label}{speed_suffix()} ---")
+        if start_seconds:
+            log(f"Marca de tiempo del enlace: empieza en {_fmt_ts(start_seconds)}.")
 
         def worker():
             try:
-                urls = yt_resolve_urls(video_id, quality_label)
-                cmd = [player_path, "--no-config", "--hwdec=auto"]
+                # mpv resuelve con yt-dlp (hook ytdl) igual que las playlists: en directos
+                # HLS arranca en ~3s; con URLs sueltas (-g) tardaba 12-28s pegado.
+                fmt = _YT_FORMATS.get(quality_label, _YT_FORMATS["Mejor (automatico)"])
+                cmd = [player_path, "--no-config", f"--hwdec={hwdec_value()}", f"--ytdl-format={fmt}"]
+                cmd += audio_af_args()
+                cmd += speed_args()
+                if start_seconds:
+                    cmd.append(f"--start={int(start_seconds)}")
                 if HEADLESS:
                     cmd += ["--vo=null", "--ao=null"]
-                if len(urls) >= 2:
-                    cmd += [urls[0], f"--audio-file={urls[1]}"]
-                elif urls:
-                    cmd += [urls[0]]
-                else:
-                    raise TwitchLiteError("yt-dlp no devolvio URLs para este video")
+                cmd.append(f"https://www.youtube.com/watch?v={video_id}")
                 state["channel"] = None
                 start_process(cmd, f"YouTube {video_id}")
                 events.put(("status", f"YouTube: {video_id}"))
@@ -1497,7 +1682,7 @@ for it in items:
         if not text:
             messagebox.showwarning("TwitchLite", "Escribe una busqueda o pega un link de YouTube.")
             return
-        vid = extract_yt_id(text)
+        vid, start_seconds = extract_yt_info(text)
         if vid and "list=" in text:
             # Playlist/Mix real: mpv + yt-dlp avanza solo entre videos de la lista.
             if state["playing"]:
@@ -1507,18 +1692,23 @@ for it in items:
                 messagebox.showerror("TwitchLite", "YouTube en PC necesita mpv. Ejecuta instalar.bat.")
                 return
             fmt = _YT_FORMATS.get(quality_var.get(), _YT_FORMATS["Mejor (automatico)"])
-            cmd = [player_path, "--no-config", "--hwdec=auto", f"--ytdl-format={fmt}"]
+            cmd = [player_path, "--no-config", f"--hwdec={hwdec_value()}", f"--ytdl-format={fmt}"]
+            cmd += audio_af_args()
+            cmd += speed_args()
+            if start_seconds:
+                cmd.append(f"--start={int(start_seconds)}")
             if HEADLESS:
                 cmd += ["--vo=null", "--ao=null"]
             cmd += [text]
             state["channel"] = None
             state["yt_queue"] = []
+            state["current"] = {"kind": "yt_playlist", "url": text, "start": start_seconds}
             set_status("Reproduciendo playlist de YouTube...")
-            log("--- YouTube playlist (mpv avanza solo) ---")
+            log(f"--- YouTube playlist (mpv avanza solo){speed_suffix()} ---")
             start_process(cmd, "YouTube playlist")
             return
         if vid:
-            play_youtube_id(vid)
+            play_youtube_id(vid, start_seconds=start_seconds)
         else:
             search_youtube(text)
 
@@ -1541,9 +1731,10 @@ for it in items:
         target = next(q[2] for q in QUALITIES if q[0] == quality_label)
         state["channel"] = channel
         state["yt_queue"] = []
+        state["current"] = {"kind": "twitch", "channel": channel, "quality": quality_label}
         remember(channel, quality_label)
         set_status(f"Conectando con {channel}...")
-        log(f"--- {channel} · {quality_label} ---")
+        log(f"--- {channel} · {quality_label}{speed_suffix()} ---")
         threading.Thread(
             target=play_worker, args=(channel, quality_label, sl_chain, target),
             daemon=True).start()
@@ -1556,6 +1747,51 @@ for it in items:
             state["stopping"] = True
             set_status("Deteniendo...")
             kill_tree(state["proc"])
+
+    def relaunch_current():
+        """Vuelve a lanzar lo que estaba sonando (usado por Actualizar stream)."""
+        cur = state.get("current") or {}
+        kind = cur.get("kind")
+        if kind == "twitch":
+            channel = cur.get("channel") or state.get("channel")
+            if not channel:
+                return
+            quality_label = cur.get("quality") or quality_var.get()
+            sl_chain = next(q[1] for q in QUALITIES if q[0] == quality_label)
+            target = next(q[2] for q in QUALITIES if q[0] == quality_label)
+            state["channel"] = channel
+            set_status(f"Actualizando {channel}...")
+            log(f"--- {channel} · {quality_label}{speed_suffix()} (actualizando) ---")
+            threading.Thread(
+                target=play_worker, args=(channel, quality_label, sl_chain, target),
+                daemon=True).start()
+        elif kind == "yt":
+            log("Actualizando YouTube: se resuelve de nuevo (en directos va al borde en vivo; "
+                "en videos vuelve a empezar o a la marca del enlace).")
+            play_youtube_id(cur.get("id"), queue=cur.get("queue") or [],
+                            start_seconds=cur.get("start"))
+        elif kind == "yt_playlist":
+            channel_var.set(cur.get("url") or "")
+            play_youtube_from_entry()
+        else:
+            set_status("No hay un stream activo para actualizar.")
+
+    def on_refresh():
+        if state.get("refreshing"):
+            return
+        if not state["playing"] or state["proc"] is None:
+            set_status("No hay nada reproduciendose para actualizar.")
+            return
+        if not state.get("current"):
+            set_status("No se que stream estaba activo para actualizarlo.")
+            return
+        state["refreshing"] = True
+        state["stopping"] = True  # el evento "ended" relanza en vez de cerrar el ciclo
+        set_status("Actualizando stream...")
+        log("Actualizando stream: cerrando y reconectando...")
+        refresh_btn.configure(state="disabled")
+        stop_btn.configure(state="disabled")
+        kill_tree(state["proc"])
 
     def on_close():
         if state["proc"] is not None:
@@ -1580,10 +1816,12 @@ for it in items:
                 elif kind == "error":
                     state["playing"] = False
                     state["proc"] = None
+                    state["refreshing"] = False
                     set_status("Error.")
                     log("ERROR: " + payload)
                     play_btn.configure(state="normal")
                     stop_btn.configure(state="disabled")
+                    refresh_btn.configure(state="disabled")
                     messagebox.showerror("TwitchLite", payload)
                 elif kind == "restart_for_update":
                     log(f"Actualización portable {payload}: cerrando para aplicar (el helper la aplica y reabre)...")
@@ -1740,6 +1978,17 @@ for it in items:
                     state["updating"] = False
                 elif kind == "ended":
                     label, code = payload
+                    if state.get("refreshing"):
+                        # Venimos de Actualizar stream: relanzar lo mismo, sin tocar la cola.
+                        state["refreshing"] = False
+                        state["playing"] = False
+                        state["proc"] = None
+                        state["stopping"] = False
+                        play_btn.configure(state="normal")
+                        stop_btn.configure(state="disabled")
+                        refresh_btn.configure(state="disabled")
+                        relaunch_current()
+                        continue
                     yt_queue = state.get("yt_queue") or []
                     if not state["stopping"] and yt_queue:
                         # Siguiente de la lista: mpv termino solo, seguimos con el que sigue.
@@ -1750,6 +1999,7 @@ for it in items:
                         state["stopping"] = False
                         play_btn.configure(state="normal")
                         stop_btn.configure(state="disabled")
+                        refresh_btn.configure(state="disabled")
                         log(f"Siguiente en cola: {nxt.get('title', '')}")
                         set_status("Siguiente video...")
                         play_youtube_id(nxt["id"], queue=yt_queue)
@@ -1766,6 +2016,7 @@ for it in items:
                         state["stopping"] = False
                         play_btn.configure(state="normal")
                         stop_btn.configure(state="disabled")
+                        refresh_btn.configure(state="disabled")
         except queue.Empty:
             pass
 
@@ -1789,12 +2040,16 @@ for it in items:
 
     play_btn.configure(command=on_play)
     stop_btn.configure(command=on_stop)
+    refresh_btn.configure(command=on_refresh)
+    btn_lat_check.configure(command=toggle_latency)
     update_btn.configure(command=on_update)
     btn_mode_twitch.configure(command=lambda: set_mode("twitch"))
     btn_mode_yt.configure(command=lambda: set_mode("youtube"))
     btn_twitch_connect.configure(command=on_twitch_connect)
     btn_follows.configure(command=load_followed)
     btn_chat_check.configure(command=toggle_chat)
+    btn_comp_check.configure(command=toggle_compressor)
+    btn_hwdec_check.configure(command=toggle_hwdec)
     btn_yt_connect.configure(command=on_yt_connect)
     btn_yt_subs.configure(command=load_yt_subscriptions)
     btn_yt_sugg.configure(command=load_yt_suggestions)
@@ -2266,6 +2521,54 @@ def extract_yt_id(text):
     return m.group(1) if m else None
 
 
+def parse_yt_timestamp(text):
+    """Segundos de la marca de tiempo de un enlace de YouTube (?t=, &start=, #t=), o None.
+
+    Acepta 90, 90s, 1m30s, 1h2m3s y 1:30. En directos no se usa: mpv arranca en el
+    borde en vivo igual (la marca solo vale dentro de la ventana DVR).
+    """
+    if not text:
+        return None
+    m = re.search(r"[?&#](?:t|start)=([^&#\s]+)", text.strip())
+    if not m:
+        return None
+    val = urllib.parse.unquote(m.group(1)).strip().lower()
+    if not val:
+        return None
+    if val.isdigit():
+        secs = int(val)
+        return secs or None
+    if ":" in val:
+        parts = val.split(":")
+        if parts and all(p.isdigit() for p in parts):
+            secs = 0
+            for p in parts:
+                secs = secs * 60 + int(p)
+            return secs or None
+        return None
+    mm = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", val)
+    if not mm or not any(mm.groups()):
+        return None
+    h, mi, s = (int(g) if g else 0 for g in mm.groups())
+    secs = h * 3600 + mi * 60 + s
+    return secs or None
+
+
+def extract_yt_info(text):
+    """(video_id, start_seconds) de un enlace de YouTube; start_seconds puede ser None."""
+    vid = extract_yt_id(text)
+    if not vid:
+        return None, None
+    return vid, parse_yt_timestamp(text)
+
+
+def _fmt_ts(secs):
+    secs = int(secs or 0)
+    h, rem = divmod(secs, 3600)
+    mi, s = divmod(rem, 60)
+    return f"{h}:{mi:02d}:{s:02d}" if h else f"{mi}:{s:02d}"
+
+
 def yt_search(query):
     prefix = find_ytdlp()
     if not prefix:
@@ -2314,21 +2617,6 @@ _YT_FORMATS = {
     "360p (muy ligero)": "bv*[height<=360]+ba/b[height<=360]",
     "Solo audio": "ba[ext=m4a]/ba",
 }
-
-
-def yt_resolve_urls(video_id, quality_label):
-    prefix = find_ytdlp()
-    if not prefix:
-        raise TwitchLiteError("Falta yt-dlp: ejecuta instalar.bat (instala streamlink + yt-dlp)")
-    fmt = _YT_FORMATS.get(quality_label, _YT_FORMATS["Mejor (automatico)"])
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    proc = subprocess.run(
-        prefix + ["-g", "--no-warnings", "--format", fmt, url],
-        capture_output=True, text=True, timeout=120)
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
-        raise TwitchLiteError("yt-dlp: " + " | ".join(tail))
-    return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip().startswith("http")]
 
 
 # --------------------------------------------------------------------------

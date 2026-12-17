@@ -26,6 +26,10 @@ Si `instalar.bat` no puede instalar mpv, descárgalo desde <https://mpv.io> y vu
 - Elige la calidad: mejor automática, 1080p60, 720p60, **480p/360p para ahorrar aún más** o **solo audio** (ideal para escuchar directos y gastar casi nada).
 - Tus últimos canales quedan en el desplegable: doble clic para reproducirlos al instante.
 - **■ Detener** cierra el reproductor. La ventana principal se puede cerrar sin dejar procesos colgados.
+- **↻ Actualizar stream** reconecta la reproducción actual (en directos va al borde en vivo; sirve también tras pausar mucho rato un directo de YouTube).
+- **Velocidad** 1x/1.25x/1.5x/2x: a 2x alcanzas el borde en vivo en la mitad del delay acumulado. **Latencia mínima en Twitch** (casilla, solo en la sección Twitch): borde en vivo 1 y caché de 1 s — menos delay, más riesgo de cortes.
+- **Compresor de audio** (general): nivelado tipo DynamicsCompressorNode de 7TV aplicado por mpv. **Aceleración por hardware** (general): apagada, mpv decodifica con la CPU.
+- Los botones **Twitch / YouTube** de la izquierda cambian de sección; cada una muestra solo sus opciones (las generales —calidad, velocidad, compresor, aceleración— quedan en ambas).
 - También puedes crear un acceso directo con argumento para abrir un canal concreto:
   `pythonw TwitchLite.pyw calco3000`
 
@@ -83,6 +87,7 @@ En la ventana, botón **YouTube** arriba de todo:
 
 - Escribe una búsqueda (Enter) o pega un link/id de video → doble clic en un resultado para reproducirlo con mpv (pantalla completa igual). El selector de calidad elige el formato (hasta solo audio).
 - yt-dlp corre como proceso externo solo al resolver (**pico transitorio ~70 MB por 2–3 s**); en régimen no suma RAM permanente (el mismo mpv de Twitch). `instalar.bat` ya lo instala junto a Streamlink.
+- Si pegas un link con marca de tiempo (`t=1m30s`), arranca en ese punto. Los directos de YouTube arrancan rápido: mpv resuelve con yt-dlp igual que las playlists (con URLs sueltas tardaban 12–28 s pegados).
 - **Conectar YouTube** (con tu Client-ID/Secret de TV; ver la guía de Google en el README de TwitchMovil): muestra un código para `google.com/device`; después, **Mis suscripciones** carga los últimos videos de tus canales reales (API oficial). Los tokens quedan en `twitchlite_config.json` de esta carpeta: no lo compartas.
 
 ## Actualizar TwitchLite
