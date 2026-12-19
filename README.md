@@ -2,9 +2,13 @@
 
 Reproductor de escritorio para Twitch y YouTube en Windows 10/11, con mpv y sin tener que dejar abierto el navegador.
 
-## Portable para Windows
+## Descargas
 
-Abre [Releases](https://github.com/Jefestrefe/Twitch-youtube-no-ads/releases), descarga el ZIP de Windows y extráelo completo antes de abrir **TwitchLite.exe**. No necesitas un instalador ni Python para el portable. Comprueba la suma publicada si Windows marca el ejecutable como no firmado.
+**[Descargar Twitch-Lite 0.6.8 para Windows (ZIP portable)](https://github.com/Jefestrefe/Twitch-youtube-no-ads/releases/download/v0.6.8/TwitchLitePortable.zip)** · [Notas de la versión](https://github.com/Jefestrefe/Twitch-youtube-no-ads/releases/tag/v0.6.8)
+
+Extrae el ZIP completo y abre **TwitchLite.exe**. No necesitas instalador ni Python. Si Windows indica que el ejecutable no está firmado, comprueba el SHA-256 publicado en las notas.
+
+**Android: [descargar el APK histórico de v0.5.9](https://github.com/Jefestrefe/Twitch-youtube-no-ads/releases/download/v0.5.9/TwitchMovil.apk).** No hay APK en 0.6.8 porque el rediseño completo de Android sigue pendiente. El enlace genérico de APK de la última versión ya no se sirve; usa el enlace histórico. La actualización automática de Android no está admitida mientras se prepara el rediseño.
 
 ## Uso
 
